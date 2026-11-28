@@ -6,6 +6,7 @@ mod dialogs;
 pub mod tab;
 pub mod theme;
 pub mod tree;
+mod update;
 mod views;
 mod widgets;
 
@@ -54,6 +55,7 @@ pub struct G4vApp {
     log: CmdLog,
     dialog: Option<GlobalDialog>,
     git: Result<String, String>,
+    update: update::Update,
     applied_theme: Option<(bool, f32)>,
 }
 
@@ -76,6 +78,7 @@ impl G4vApp {
             log: CmdLog::default(),
             dialog: None,
             git: crate::git::git_version(),
+            update: update::Update::default(),
             applied_theme: None,
         };
         if app.git.is_ok() {
@@ -114,10 +117,8 @@ impl G4vApp {
 
     fn close_tab(&mut self, i: usize) {
         if i < self.tabs.len() {
-            if self.tabs[i].has_pending_work() {
-                self.dialog = Some(GlobalDialog::Error(
-                    "This project still has an operation running. Wait for it to finish before closing the tab.".into(),
-                ));
+            if let Some(job) = self.tabs[i].pending_operation() {
+                self.dialog = Some(GlobalDialog::Error(format!("Wait for “{job}” to finish before closing {}.", self.tabs[i].title)));
                 return;
             }
             self.tabs.remove(i);
@@ -221,6 +222,11 @@ impl G4vApp {
                 });
             }
             ui.menu_button("Help", |ui| {
+                if ui.button("Check for updates…").clicked() {
+                    ui.close();
+                    self.update.start(ui.ctx());
+                    self.dialog = Some(GlobalDialog::About);
+                }
                 if ui.button("g4v for Perforce users").clicked() {
                     ui.close();
                     self.dialog = Some(GlobalDialog::Help);
@@ -587,6 +593,13 @@ impl G4vApp {
                     if let Ok(v) = &self.git {
                         ui.label(theme::small(v.clone()));
                     }
+                    ui.separator();
+                    let pending = self.tabs.iter().find_map(RepoTab::pending_operation);
+                    if self.update.show(ui, pending.as_deref()) {
+                        self.persist();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        keep = false;
+                    }
                     if ui.button("Close").clicked() {
                         keep = false;
                     }
@@ -725,9 +738,11 @@ impl eframe::App for G4vApp {
         for t in &mut self.tabs {
             t.tick(&ctx, &self.settings);
         }
-        if ctx.input(|i| i.viewport().close_requested()) && self.tabs.iter().any(RepoTab::has_pending_work) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.dialog = Some(GlobalDialog::Error("An operation is still running. Wait for it to finish before exiting g4v.".into()));
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if let Some((project, job)) = self.tabs.iter().find_map(|t| t.pending_operation().map(|job| (&t.title, job))) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.dialog = Some(GlobalDialog::Error(format!("Wait for “{job}” in {project} to finish before exiting g4v.")));
+            }
         }
         // Requests from tabs (e.g. open a submodule).
         let mut requests = Vec::new();

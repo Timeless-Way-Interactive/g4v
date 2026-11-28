@@ -289,11 +289,17 @@ impl RepoTab {
                 }
                 self.on_sync(sync);
             }
-            BinSyncOutcome::UpToDate { waiting: 0 } => self.toast("You already have the latest version, and its build is installed."),
-            BinSyncOutcome::UpToDate { waiting } => {
-                self.toast(format!("You're on the newest change that has a build. {waiting} newer change(s) don't have one yet."))
+            BinSyncOutcome::UpToDate { waiting, kept } => {
+                let mut message = "The latest available editor build is installed.".to_owned();
+                if waiting > 0 {
+                    message.push_str(&format!(" {waiting} newer change(s) are waiting for a build."));
+                }
+                if !kept.is_empty() {
+                    message.push_str(&format!(" Kept your local work in {}.", kept.join(", ")));
+                }
+                self.toast(message);
             }
-            BinSyncOutcome::Synced { moved, installed, waiting } => {
+            BinSyncOutcome::Synced { moved, installed, waiting, kept } => {
                 let mut parts = Vec::new();
                 match moved {
                     0 => {}
@@ -308,6 +314,9 @@ impl RepoTab {
                 }
                 if parts.is_empty() {
                     parts.push("Up to date".into());
+                }
+                if !kept.is_empty() {
+                    parts.push(format!("kept your local work in {}", kept.join(", ")));
                 }
                 self.toast(format!("{}.", parts.join("; ")));
             }

@@ -175,7 +175,7 @@ fn clone_at_a_building_tip_goes_back_to_the_newest_build_and_installs_it() {
     let cfg = config(false);
 
     let out = get_latest(&w, &r, &cfg).unwrap();
-    assert_eq!(out, BinSyncOutcome::Synced { moved: -1, installed: Some("k1".into()), waiting: 1 });
+    assert_eq!(out, BinSyncOutcome::Synced { moved: -1, installed: Some("k1".into()), waiting: 1, kept: vec![] });
     assert_eq!(head(&r), w.c[1], "content-only c2 shares k1, so it is the newest change with a build");
     assert_eq!(read(&r, "bin/app.exe"), "app v1");
     assert_eq!(read(&r, "bin/.binkey"), "k1");
@@ -185,7 +185,7 @@ fn clone_at_a_building_tip_goes_back_to_the_newest_build_and_installs_it() {
     let st = sync::status(&r, &cfg);
     assert!(st.up_to_date);
     assert_eq!((st.waiting, st.building), (1, 1));
-    assert_eq!(get_latest(&w, &r, &cfg).unwrap(), BinSyncOutcome::UpToDate { waiting: 1 });
+    assert_eq!(get_latest(&w, &r, &cfg).unwrap(), BinSyncOutcome::UpToDate { waiting: 1, kept: vec![] });
     assert!(sync::launch_blocker(&r, &cfg).is_none());
 }
 
@@ -200,7 +200,7 @@ fn a_finished_build_moves_forward_and_cleans_up_only_its_own_files() {
     let n2 = w.publish("k2", &[("bin/app.exe", "app v2"), ("bin/sub/new.dll", "new")]);
     w.note(&w.c[2], &n2);
     let out = get_latest(&w, &r, &cfg).unwrap();
-    assert_eq!(out, BinSyncOutcome::Synced { moved: 1, installed: Some("k2".into()), waiting: 0 });
+    assert_eq!(out, BinSyncOutcome::Synced { moved: 1, installed: Some("k2".into()), waiting: 0, kept: vec![] });
     assert_eq!(head(&r), w.c[2]);
     assert_eq!(read(&r, "bin/app.exe"), "app v2");
     assert_eq!(read(&r, "bin/sub/new.dll"), "new");
@@ -396,6 +396,118 @@ fn a_clean_submodule_with_local_commits_counts_as_a_programmer_workspace() {
         BinSyncOutcome::Normal { reason, .. } => assert!(reason.contains("lib"), "{reason}"),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn engine_sync_preserves_art_and_follows_published_pin_drift() {
+    let w = World::standard();
+    let lib = w.tmp.path().join("library");
+    git(w.tmp.path(), &["init", "-b", "main", lib.to_str().unwrap()]);
+    for version in ["one", "two", "three"] {
+        std::fs::write(lib.join("asset"), version).unwrap();
+        git(&lib, &["add", "asset"]);
+        git(&lib, &["commit", "-m", version]);
+    }
+    let old = git(&lib, &["rev-parse", "HEAD~2"]);
+    let tip = git(&lib, &["rev-parse", "HEAD"]);
+    for name in ["Engine Source", "SourceAssets"] {
+        git(&w.seed, &["submodule", "add", lib.to_str().unwrap(), name]);
+        git(&w.seed.join(name), &["switch", "--detach", &old]);
+    }
+    git(&w.seed, &["add", "-A"]);
+    git(&w.seed, &["commit", "-m", "old pins"]);
+    git(&w.seed, &["push"]);
+    let plain = w.clone("plain");
+    let artist = w.clone("artist");
+    for repo in [&artist, &plain] {
+        git(repo.root(), &["submodule", "update", "--init"]);
+        git(repo.root(), &["config", "submodule.recurse", "true"]);
+        git(&repo.abs("Engine Source"), &["switch", "--detach", "origin/main~1"]);
+        let art = repo.abs("SourceAssets");
+        git(&art, &["switch", "-c", "my-art"]);
+        std::fs::write(art.join("sketch"), "local commit").unwrap();
+        git(&art, &["add", "sketch"]);
+        git(&art, &["commit", "-m", "sketch"]);
+        std::fs::write(art.join("asset"), "staged art").unwrap();
+        git(&art, &["add", "asset"]);
+        std::fs::write(art.join("asset"), "working art").unwrap();
+        std::fs::write(art.join("untracked"), "new art").unwrap();
+    }
+    for path in ["Engine Source", "SourceAssets"] {
+        git(&w.seed.join(path), &["switch", "--detach", &tip]);
+    }
+    git(&w.seed, &["config", "-f", ".gitmodules", "submodule.blender.path", "Tools/TWI-Blender"]);
+    std::fs::create_dir_all(w.seed.join(".g4v")).unwrap();
+    std::fs::write(w.seed.join(".g4v/submodules.toml"), "optional = ['SourceAssets', 'Tools/TWI-Blender']").unwrap();
+    git(&w.seed, &["config", "-f", ".gitmodules", "submodule.blender.url", "../unavailable.git"]);
+    git(&w.seed, &["add", "-A"]);
+    git(&w.seed, &["update-index", "--add", "--cacheinfo", "160000", &tip, "Tools/TWI-Blender"]);
+    git(&w.seed, &["commit", "-m", "new engine and art pins"]);
+    git(&w.seed, &["push"]);
+    let target = git(&w.seed, &["rev-parse", "HEAD"]);
+    w.note(&target, &w.publish("art-build", &[("bin/app.exe", "latest editor")]));
+    let cfg = config(false);
+    assert!(matches!(get_latest(&w, &artist, &cfg).unwrap(), BinSyncOutcome::Synced { kept, .. } if kept == ["SourceAssets"]));
+    assert_eq!(read(&artist, "bin/app.exe"), "latest editor");
+    assert_eq!(
+        plain.sync(PullMode::Merge, &["SourceAssets".into(), "Engine Source".into()]).unwrap(),
+        SyncOutcome::KeptLocal { commits: 1, paths: vec!["SourceAssets".into()] }
+    );
+    for repo in [&artist, &plain] {
+        assert_eq!(git(repo.root(), &["rev-parse", "HEAD"]), target);
+        assert_eq!(git(&repo.abs("Engine Source"), &["rev-parse", "HEAD"]), tip);
+        let art = repo.abs("SourceAssets");
+        assert_eq!(git(&art, &["branch", "--show-current"]), "my-art");
+        assert_eq!(git(&art, &["log", "-1", "--format=%s"]), "sketch");
+        assert_eq!(git(&art, &["show", ":asset"]), "staged art");
+        assert_eq!(read(repo, "SourceAssets/asset"), "working art");
+        assert_eq!(read(repo, "SourceAssets/untracked"), "new art");
+        assert!(!repo.abs("Tools/TWI-Blender/.git").exists());
+        assert!(repo.list_shelves().unwrap().is_empty());
+        git(repo.root(), &["add", "--", "SourceAssets"]);
+        assert!(repo.sync(PullMode::Merge, &[]).unwrap_err().to_string().contains("pin"));
+    }
+}
+
+#[test]
+fn failed_first_checkout_leaves_apparent_changes_and_recovery_preserves_them() {
+    let w = World::new();
+    let library = w.tmp.path().join("blender");
+    git(w.tmp.path(), &["init", "-b", "main", library.to_str().unwrap()]);
+    for i in 0..32 {
+        std::fs::write(library.join(format!("file{i}")), "tracked file").unwrap();
+    }
+    std::fs::write(library.join(".gitattributes"), "*.blend filter=fixture-lfs\n").unwrap();
+    std::fs::write(library.join("brush.blend"), "pointer").unwrap();
+    git(&library, &["add", "-A"]);
+    git(&library, &["commit", "-m", "source and brush"]);
+    git(&w.seed, &["submodule", "add", library.to_str().unwrap(), "Tools/TWI-Blender"]);
+    git(&w.seed, &["commit", "-m", "pin Blender"]);
+    let old = git(&w.seed, &["rev-parse", "HEAD"]);
+    git(&w.seed, &["commit", "--allow-empty", "-m", "new project"]);
+    git(&w.seed, &["push"]);
+    let repo = w.clone("artist");
+    git(repo.root(), &["config", "submodule.recurse", "true"]);
+    let failure = Command::new("git")
+        .current_dir(repo.root())
+        .args(["-c", "filter.fixture-lfs.required=true", "-c", "filter.fixture-lfs.smudge=false", "submodule", "update", "--init"])
+        .output()
+        .unwrap();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("smudge filter"), "{failure:?}");
+    let child = repo.abs("Tools/TWI-Blender");
+    let status = git(&child, &["status", "--porcelain"]);
+    assert!(status.lines().count() >= 32, "{status}");
+    std::fs::write(child.join("my-drawing"), "artist work").unwrap();
+    let dirty = git(&child, &["status", "--porcelain"]);
+    let txn = Txn { phase: Phase::Moving, target: head(&repo), key: None, old_head: old.clone(), submodules: vec![], deps_ran: false };
+    std::fs::create_dir_all(repo.meta_dir()).unwrap();
+    std::fs::write(repo.meta_dir().join("binaries-txn.json"), serde_json::to_vec(&txn).unwrap()).unwrap();
+    assert!(sync::recover(&repo, &config(false), &|_| {}).unwrap());
+    assert_eq!(head(&repo), old);
+    assert_eq!(git(&child, &["status", "--porcelain"]), dirty);
+    assert_eq!(read(&repo, "Tools/TWI-Blender/my-drawing"), "artist work");
+    assert!(sync::pending_txn(&repo).is_none());
 }
 
 /// The real GitHub path: tag lookup, asset id, redirected download. Network, so opt-in:

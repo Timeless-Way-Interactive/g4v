@@ -478,7 +478,8 @@ impl RepoTab {
                 ui.heading(title.as_str());
                 ui.add_space(4.0);
                 ui.label(body.as_str());
-                let (ok, cancel) = buttons(ui, "OK", true, false);
+                let label = if matches!(action, Action::ApplyResolution(..)) { "Stage deletion" } else { "OK" };
+                let (ok, cancel) = buttons(ui, label, true, false);
                 if ok {
                     actions.push(action.clone());
                     return Outcome::Close;

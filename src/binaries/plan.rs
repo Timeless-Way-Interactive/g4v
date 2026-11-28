@@ -17,6 +17,8 @@ pub struct Facts {
     pub have_index: bool,
     /// Key of the installed build, when the install is complete.
     pub installed_key: Option<String>,
+    /// A required checkout is missing or a managed submodule still needs to move.
+    pub needs_checkout: bool,
     /// Is `HEAD` an ancestor of the candidate? Is the candidate an ancestor of `HEAD`? Filled per candidate.
     pub head_is_ancestor_of: Vec<bool>,
     pub is_ancestor_of_head: Vec<bool>,
@@ -128,7 +130,11 @@ pub fn decide(facts: &Facts) -> Plan {
     }
     match out.first() {
         None => Plan::NoBuild,
-        Some(first) if first.movement == Movement::Stay && facts.installed_key.as_deref() == Some(first.note.key.as_str()) => {
+        Some(first)
+            if !facts.needs_checkout
+                && first.movement == Movement::Stay
+                && facts.installed_key.as_deref() == Some(first.note.key.as_str()) =>
+        {
             Plan::UpToDate
         }
         Some(_) => Plan::Go(out),

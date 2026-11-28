@@ -204,14 +204,24 @@ fn very_large_text_diff_is_bounded_without_blocking_git() {
 fn worker_reports_panics_and_continues_the_queue() {
     let w = world();
     let worker = g4v::worker::Worker::new(w.a.clone(), "test", || {});
+    let (release, wait) = std::sync::mpsc::channel();
+    worker.refresh("status", move |_| {
+        wait.recv().unwrap();
+        0
+    });
+    assert!(worker.busy());
+    assert_eq!(worker.pending_operation(), None);
     worker.submit("failing job", |_| -> u32 { panic!("injected failure") });
     worker.submit("next job", |_| 42);
+    assert_eq!(worker.pending_operation().as_deref(), Some("failing job"));
+    release.send(()).unwrap();
     let start = std::time::Instant::now();
     while worker.busy() && start.elapsed() < std::time::Duration::from_secs(10) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(!worker.busy());
-    assert_eq!(worker.poll(), vec![42]);
+    assert_eq!(worker.pending_operation(), None);
+    assert_eq!(worker.poll(), vec![0, 42]);
     let errors = worker.poll_errors();
     assert_eq!(errors.len(), 1);
     assert!(errors[0].contains("failing job"));
@@ -304,6 +314,82 @@ fn merge_conflict_take_theirs() {
     w.b.continue_op(st.op).unwrap();
     assert_eq!(read(&w.b, "a.txt"), "alice\n");
     assert_eq!(w.b.status().unwrap().op, RepoOp::None);
+}
+
+#[test]
+fn binary_choices_stage_the_exact_side_shown_in_merges_and_rebases() {
+    let path = "my [hero].uasset";
+    for mode in [PullMode::Merge, PullMode::Rebase] {
+        for side in [Side::Mine, Side::Theirs] {
+            let w = world();
+            let incoming = b"incoming\x00\xff\n";
+            let mine = b"mine\x00\xee\n";
+            std::fs::write(w.a.abs(path), incoming).unwrap();
+            w.a.commit_paths(&paths(&[path]), "incoming asset").unwrap();
+            w.a.push_current().unwrap();
+            std::fs::write(w.b.abs(path), mine).unwrap();
+            w.b.commit_paths(&paths(&[path]), "my asset").unwrap();
+            let expected_blob = git(if side == Side::Mine { w.b.root() } else { w.a.root() }, &["rev-parse", &format!("HEAD:{path}")]);
+            assert_eq!(w.b.sync(mode, &[]).unwrap(), SyncOutcome::Conflicts);
+            let st = w.b.status().unwrap();
+            let file = st.find(path).unwrap();
+            assert_eq!(side.label(file, st.op), if side == Side::Mine { "Keep my version" } else { "Use incoming version" });
+            w.b.resolve_take(file, side, st.op).unwrap();
+            assert_eq!(git(w.b.root(), &["rev-parse", &format!(":{path}")]), expected_blob);
+            assert_eq!(std::fs::read(w.b.abs(path)).unwrap(), if side == Side::Mine { &mine[..] } else { &incoming[..] });
+            assert!(w.b.resolve_take(file, side, st.op).is_err());
+            w.b.continue_op(st.op).unwrap();
+            assert_eq!(git(w.b.root(), &["rev-parse", &format!("HEAD:{path}")]), expected_blob);
+        }
+    }
+}
+
+#[test]
+fn lfs_resolution_materializes_the_asset_and_stages_its_pointer() {
+    let w = world();
+    let repo = &w.a;
+    if !Command::new("git").args(["lfs", "version"]).output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    git(repo.root(), &["lfs", "install", "--local"]);
+    write(repo, ".gitattributes", "*.uasset filter=lfs diff=lfs merge=binary -text\n");
+    let path = "hero.uasset";
+    std::fs::write(repo.abs(path), b"base\0").unwrap();
+    git(repo.root(), &["add", "-A"]);
+    git(repo.root(), &["commit", "-m", "base asset"]);
+    git(repo.root(), &["switch", "-c", "incoming"]);
+    std::fs::write(repo.abs(path), b"incoming\0bytes").unwrap();
+    git(repo.root(), &["commit", "-am", "incoming asset"]);
+    git(repo.root(), &["switch", "main"]);
+    std::fs::write(repo.abs(path), b"local\0bytes").unwrap();
+    git(repo.root(), &["commit", "-am", "local asset"]);
+    assert!(repo.run(&["merge", "incoming"]).is_err());
+    let st = repo.status().unwrap();
+    repo.resolve_take(st.find(path).unwrap(), Side::Theirs, st.op).unwrap();
+    assert_eq!(std::fs::read(repo.abs(path)).unwrap(), b"incoming\0bytes");
+    let pointer = git(repo.root(), &["show", ":hero.uasset"]);
+    assert!(pointer.starts_with("version https://git-lfs.github.com/spec/v1"));
+    assert_eq!(pointer, git(repo.root(), &["show", "incoming:hero.uasset"]));
+}
+
+#[test]
+fn choosing_an_incoming_deletion_in_a_rebase_removes_the_asset() {
+    let w = world();
+    git(w.a.root(), &["rm", "a.txt"]);
+    git(w.a.root(), &["commit", "-m", "delete asset"]);
+    w.a.push_current().unwrap();
+    std::fs::write(w.b.abs("a.txt"), b"binary\0edit").unwrap();
+    w.b.commit_paths(&paths(&["a.txt"]), "edit asset").unwrap();
+    assert_eq!(w.b.sync(PullMode::Rebase, &[]).unwrap(), SyncOutcome::Conflicts);
+    let status = w.b.status().unwrap();
+    let f = status.find("a.txt").unwrap();
+    assert_eq!(Side::Theirs.label(f, status.op), "Accept incoming deletion");
+    assert_eq!(Side::Mine.label(f, status.op), "Keep my version");
+    w.b.resolve_take(f, Side::Theirs, status.op).unwrap();
+    assert!(!w.b.abs("a.txt").exists());
+    assert!(!w.b.status().unwrap().has_conflicts());
+    w.b.continue_op(status.op).unwrap();
+    assert!(!w.b.abs("a.txt").exists());
 }
 
 #[test]
@@ -699,6 +785,29 @@ mod tab_flows {
 
     fn errors(tab: &RepoTab) -> Vec<String> {
         tab.toasts.iter().filter(|t| t.error).map(|t| t.text.clone()).collect()
+    }
+
+    #[test]
+    fn deletion_confirmation_is_bound_to_the_displayed_conflict() {
+        let w = world();
+        git(w.a.root(), &["rm", "a.txt"]);
+        git(w.a.root(), &["commit", "-m", "remove"]);
+        w.a.push_current().unwrap();
+        write(&w.b, "a.txt", "my asset");
+        w.b.commit_paths(&paths(&["a.txt"]), "edit").unwrap();
+        assert_eq!(w.b.sync(PullMode::Merge, &[]).unwrap(), SyncOutcome::Conflicts);
+        let (mut tab, ctx) = open(&w.b);
+        tab.handle(Action::Resolve("a.txt".into(), Side::Theirs), &settings());
+        let Some(Dialog::Confirm { title, body, action }) = tab.dialog.take() else { panic!("missing deletion confirmation") };
+        assert_eq!(title, "Accept incoming deletion");
+        assert!(body.contains("a.txt"));
+        assert_eq!(read(&w.b, "a.txt"), "my asset");
+        // Another tool resolves the file before the artist confirms.
+        git(w.b.root(), &["add", "a.txt"]);
+        tab.handle(action, &settings());
+        settle(&mut tab, &ctx);
+        assert!(errors(&tab).iter().any(|e| e.contains("no longer conflicted")));
+        assert_eq!(read(&w.b, "a.txt"), "my asset");
     }
 
     #[test]

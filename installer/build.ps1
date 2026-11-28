@@ -90,10 +90,14 @@ Git LFS $($pins.git_lfs.version)
 
     # Smoke test before shipping: the bundled git, LFS and GCM all start, and the config is ours.
     $g = Join-Path $git 'cmd\git.exe'
-    $v = & $g --version; if ($LASTEXITCODE) { throw 'bundled git does not start' }
-    $l = & $g lfs version; if ($LASTEXITCODE -or $l -notmatch [regex]::Escape($pins.git_lfs.version)) { throw "bundled git runs the wrong git-lfs: $l" }
-    $c = & $g credential-manager --version; if ($LASTEXITCODE) { throw 'bundled Git Credential Manager does not start' }
-    $origin = & $g config --system --show-origin --get core.longpaths
+    # Test from outside the source checkout so GCM does not read its repository config.
+    Push-Location ([IO.Path]::GetTempPath())
+    try {
+        $v = & $g --version; if ($LASTEXITCODE) { throw 'bundled git does not start' }
+        $l = & $g lfs version; if ($LASTEXITCODE -or $l -notmatch [regex]::Escape($pins.git_lfs.version)) { throw "bundled git runs the wrong git-lfs: $l" }
+        $c = & $g credential-manager --version; if ($LASTEXITCODE) { throw 'bundled Git Credential Manager does not start' }
+        $origin = & $g config --system --show-origin --get core.longpaths
+    } finally { Pop-Location }
     if ($origin -notmatch [regex]::Escape($git.Replace('\', '/')) -and $origin -notmatch 'etc/gitconfig') { throw "unexpected system config: $origin" }
     Write-Output "Bundle: $v, $l, GCM $c"
 
@@ -103,11 +107,11 @@ Git LFS $($pins.git_lfs.version)
 
 Push-Location $root
 try {
-    cargo build --release
+    cargo build --locked --release
     if ($LASTEXITCODE -ne 0) { throw 'cargo build (g4v) failed' }
     Push-Location $installer
     try {
-        cargo build --release
+        cargo build --locked --release
         if ($LASTEXITCODE -ne 0) { throw 'cargo build (installer) failed' }
     } finally { Pop-Location }
     $version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value

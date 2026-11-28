@@ -288,7 +288,7 @@ impl Repo {
     /// Copies a teammate's shelf into my local shelves.
     pub fn fetch_shelves(&self, remote: &str) -> GitResult<()> {
         self.git()
-            .args(["fetch", "--prune", "--no-tags", "--quiet"])
+            .args(["fetch", "--no-recurse-submodules", "--prune", "--no-tags", "--quiet"])
             .arg(remote)
             .arg(format!("+{LOCAL_PREFIX}*:{REMOTE_PREFIX}{remote}/*"))
             .quiet()

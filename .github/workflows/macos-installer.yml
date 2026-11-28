@@ -3,8 +3,7 @@ name: macOS installer
 on:
   workflow_dispatch:
   push:
-    tags: ['v*']
-    # Branch pushes build only when the installer itself changes (path filters don't apply to tags).
+    # The release workflow builds tagged installers.
     branches: ['**']
     paths:
       - 'installer/macos/**'
@@ -20,6 +19,8 @@ jobs:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: bash installer/macos/build.sh
+      - name: Verify the disk image
+        run: hdiutil verify dist/*.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: g4v-macos-dmg

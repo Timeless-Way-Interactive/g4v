@@ -1,10 +1,10 @@
 [package]
 name = "g4v"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 description = "A friendly, P4V-style visual client for Git with changelists, shelves, LFS locks and out-of-date indicators."
 license = "MIT"
-repository = "https://github.com/ClayMStamper/g4v"
+repository = "https://github.com/Timeless-Way-Interactive/g4v"
 default-run = "g4v"
 
 [dependencies]

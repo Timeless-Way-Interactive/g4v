@@ -1034,59 +1034,66 @@ impl RepoTab {
     }
 
     fn conflicts_section(&mut self, ui: &mut Ui, conflicts: &[FileStatus], op: RepoOp, actions: &mut Vec<Action>) {
-        egui::Frame::new()
-            .stroke(egui::Stroke::new(1.0, RED))
-            .corner_radius(6)
-            .inner_margin(8)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} Resolve conflicts ({})", icon::CONFLICT, conflicts.len())).strong().color(RED));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Abort").on_hover_text("Cancel and go back to how things were").clicked() {
-                            actions.push(Action::AbortOp);
-                        }
-                        if ui.add_enabled(conflicts.is_empty(), egui::Button::new(RichText::new("Continue").strong())).clicked() {
-                            actions.push(Action::ContinueOp);
-                        }
-                    });
-                });
-                if conflicts.is_empty() {
-                    ui.label(format!("All files resolved. Press Continue to finish the {}.", op.label()));
+        egui::Frame::new().stroke(egui::Stroke::new(1.0, RED)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} Resolve conflicts ({})", icon::CONFLICT, conflicts.len())).strong().color(RED));
+                if op == RepoOp::None {
                     return;
                 }
-                ui.label(theme::small(
-                    "These files were changed by you and by someone else. For art/binary files pick a whole version; for text you can also merge in a merge tool.",
-                ));
-                for f in conflicts {
-                    ui.horizontal(|ui| {
-                        let sel = self.selection.contains(&f.path);
-                        if ui.selectable_label(sel, format!("{} {}", icon::CONFLICT, f.path)).clicked() {
-                            self.selection = [f.path.clone()].into_iter().collect();
-                            actions.push(Action::ShowDiff(DiffTarget::Working { path: f.path.clone() }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Abort").on_hover_text("Cancel and go back to how things were").clicked() {
+                        actions.push(Action::AbortOp);
+                    }
+                    if ui.add_enabled(conflicts.is_empty(), egui::Button::new(RichText::new("Continue").strong())).clicked() {
+                        actions.push(Action::ContinueOp);
+                    }
+                });
+            });
+            if conflicts.is_empty() {
+                ui.label(format!("All files resolved. Press Continue to finish the {}.", op.label()));
+                return;
+            }
+            ui.label(theme::small(
+                "Choose the whole file to keep. Each choice stages that version and backs up the file on disk in Shelves.",
+            ));
+            for f in conflicts {
+                ui.vertical(|ui| {
+                    let sel = self.selection.contains(&f.path);
+                    if ui.selectable_label(sel, format!("{} {}", icon::CONFLICT, f.path)).clicked() {
+                        self.selection = [f.path.clone()].into_iter().collect();
+                        actions.push(Action::ShowDiff(DiffTarget::Working { path: f.path.clone() }));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if f.submodule {
+                            ui.label("Choose the commit in the submodule, then stage its pin in the parent project.");
                         }
-                        let what = match (f.conflict_ours_exists(), f.conflict_theirs_exists()) {
-                            (true, true) => "",
-                            (false, _) | (_, false) => " (deleted on one side)",
-                        };
-                        ui.label(theme::small(what));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Mark resolved").on_hover_text("I edited the file myself and it's correct now").clicked() {
-                                actions.push(Action::MarkResolved(f.path.clone()));
+                        for side in [Side::Mine, Side::Theirs] {
+                            let label = side.label(f, op);
+                            let source = match (op, side) {
+                                (RepoOp::Rebase, Side::Mine) => "Your local commit being replayed",
+                                (RepoOp::Rebase, Side::Theirs) => "The branch you are rebasing onto, including earlier replayed commits",
+                                (_, Side::Mine) => "The current side of this change",
+                                (_, Side::Theirs) => "The change being applied to the current branch",
+                            };
+                            if ui.add_enabled(!f.submodule, egui::Button::new(label)).on_hover_text(source).clicked() {
+                                actions.push(Action::Resolve(f.path.clone(), side));
                             }
-                            if ui.button("Merge tool").on_hover_text("Open your configured merge tool").clicked() {
+                        }
+                        ui.menu_button("Manual merge", |ui| {
+                            if ui.button("Open merge tool").clicked() {
                                 actions.push(Action::MergeTool(f.path.clone()));
+                                ui.close();
                             }
-                            if ui.button("Take theirs").on_hover_text("Use the version from the server / other branch").clicked() {
-                                actions.push(Action::Resolve(f.path.clone(), Side::Theirs));
-                            }
-                            if ui.button(RichText::new("Keep mine").strong()).on_hover_text("Use your version").clicked() {
-                                actions.push(Action::Resolve(f.path.clone(), Side::Mine));
+                            if ui.button("Stage my edited file").clicked() {
+                                actions.push(Action::MarkResolved(f.path.clone()));
+                                ui.close();
                             }
                         });
                     });
-                }
-            });
+                });
+            }
+        });
     }
 
     fn changelist_section(&mut self, ui: &mut Ui, id: u32, order: &[String], modifiers: egui::Modifiers, actions: &mut Vec<Action>) {

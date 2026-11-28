@@ -23,7 +23,7 @@ destructive step is guarded or backed up.
 | Submit                        | **Submit**: commit exactly those files and upload them   | `git commit --only <paths>` + `git push` (auto-integrates if rejected) |
 | Shelve / Unshelve             | **Shelve** any files and optionally **share** them with the team | commit objects under `refs/g4v/shelves/*` (pushable)        |
 | Revert                        | **Revert** (an automatic backup shelf is always made first) | `git restore`                                                    |
-| Resolve                       | **Keep mine / Take theirs / Merge tool / Mark resolved**  | `checkout --ours/--theirs`, with rebase sides already swapped for you |
+| Resolve                       | **Keep my version / Use incoming version**  | Stage the chosen file, with rebase sides mapped automatically |
 | Submitted changelists         | **History** tab with **CL #** numbers, branch graph, details and diffs | `git log`, `git show`; CL # = first-parent position  |
 | Streams                       | **Branches** panel and toolbar branch picker              | `git switch`, `git merge`                                          |
 | `p4 opened -a`                | **Locks** tab: who has what checked out                   | `git lfs locks --verify`                                           |
@@ -50,8 +50,9 @@ remotes, stashes, cherry-pick and "back out this change" (revert commit).
   the server. If any do, it stops and offers to shelve or revert them, so local work is never overwritten. When there
   are no local commits it fast-forwards; otherwise it rebases or merges (your choice in Settings). Submodules are
   updated too.
-* **Conflict resolution** for people who don't know what "ours" means: *Keep mine* and *Take theirs* do the right
-  thing during both merges and rebases. *Continue* and *Abort* are always one click away.
+* **Resolve binary assets** in Pending. Choose *Keep my version* or *Use incoming version* for each file, then
+  press *Continue*. If a side deleted the asset, its button names the deletion and asks for confirmation.
+  The on-disk version is saved under *Shelves › Show automatic backups*. Text merge tools are under *Manual merge*.
 * **Shelves:** shelve any subset of files without touching your workspace (or revert them in the same step), share them
   with teammates through the server, and unshelve into a new changelist. When you switch branches with uncommitted
   work, g4v can shelve it and offer it back when you return.
@@ -125,6 +126,10 @@ cargo run --release -- path/to/repo another/repo
 ```
 
 ### Windows installer
+
+In G4V, open **Help → Check for updates…** to see the installed version and any newer stable release.
+Download the installer, then choose **Quit g4v and open installer**. Windows Setup opens at your existing
+installation folder. On macOS, drag the app from the disk image to Applications and choose **Replace**.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File installer\build.ps1

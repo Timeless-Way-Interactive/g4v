@@ -35,13 +35,13 @@ export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS"
 BIN_DIR="target/macos"
 mkdir -p "$BIN_DIR"
 if [[ "$NATIVE" == 1 ]]; then
-    cargo build --release --bin g4v
+    cargo build --locked --release --bin g4v
     cp target/release/g4v "$BIN_DIR/g4v"
 else
     TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
     rustup target add "${TARGETS[@]}"
     for t in "${TARGETS[@]}"; do
-        cargo build --release --bin g4v --target "$t"
+        cargo build --locked --release --bin g4v --target "$t"
     done
     lipo -create -output "$BIN_DIR/g4v" \
         target/aarch64-apple-darwin/release/g4v \

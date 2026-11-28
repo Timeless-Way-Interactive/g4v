@@ -203,6 +203,7 @@ pub enum Action {
     FileHistory(String),
     RevealInTree(String),
     Resolve(String, Side),
+    ApplyResolution(FileStatus, Side, RepoOp),
     MarkResolved(String),
     MergeTool(String),
     ContinueOp,
@@ -578,6 +579,10 @@ impl RepoTab {
         self.net.busy()
     }
 
+    pub fn pending_operation(&self) -> Option<String> {
+        self.local.pending_operation().or_else(|| self.net.pending_operation())
+    }
+
     pub fn has_pending_work(&self) -> bool {
         self.local.busy()
     }
@@ -715,7 +720,7 @@ impl RepoTab {
         }
         self.status_inflight = true;
         self.last_status = Instant::now();
-        self.local.submit("status", |r| {
+        self.local.refresh("status", |r| {
             let started = Instant::now();
             let res = r.status().map_err(es);
             Msg::Status(res, started.elapsed())
@@ -727,7 +732,7 @@ impl RepoTab {
             return;
         }
         self.tree_stale = false;
-        self.local.submit("Reading files", |r| {
+        self.local.refresh("Reading files", |r| {
             Msg::Tree((|| {
                 let tracked = r.tracked_files().map_err(es)?;
                 // Attributes can come from nested folders or .git/info/attributes, not just the root file.
@@ -745,7 +750,7 @@ impl RepoTab {
     }
 
     pub fn request_refs(&mut self) {
-        self.local.submit("Reading branches", |r| {
+        self.local.refresh("Reading branches", |r| {
             Msg::Refs(r.branches().map_err(es).map(|branches| RefsData {
                 identity: r.identity(),
                 default_remote: r.default_remote(),
@@ -758,7 +763,7 @@ impl RepoTab {
     }
 
     pub fn request_shelves(&mut self) {
-        self.local.submit("Reading shelves", |r| Msg::Shelves(r.list_shelves().map_err(es)));
+        self.local.refresh("Reading shelves", |r| Msg::Shelves(r.list_shelves().map_err(es)));
     }
 
     pub fn request_history(&mut self) {
@@ -767,7 +772,7 @@ impl RepoTab {
         let gen = self.history_gen;
         let scope = self.history_scope.clone();
         let has_up = self.status.as_ref().map(|s| s.branch.upstream.is_some()).unwrap_or(true);
-        self.local.submit("Reading history", move |r| {
+        self.local.refresh("Reading history", move |r| {
             let res = r.log(&scope, 2000, has_up);
             // Retry without the upstream if it vanished.
             let res = match res {
@@ -782,7 +787,7 @@ impl RepoTab {
         if !self.uses_lfs {
             return;
         }
-        self.net.submit("Checking locks", |r| Msg::Locks(r.lfs_locks().map_err(es)));
+        self.net.refresh("Checking locks", |r| Msg::Locks(r.lfs_locks().map_err(es)));
     }
 
     pub fn request_fetch(&mut self) {
@@ -791,7 +796,7 @@ impl RepoTab {
         }
         self.fetch_inflight = true;
         let bin_cfg = self.bin.active().cloned();
-        self.net.submit("Checking server", move |r| {
+        self.net.refresh("Checking server", move |r| {
             Msg::Fetched((|| {
                 let remote = r.fetch().map_err(es)?;
                 let incoming = r.incoming_changes().map_err(es)?;
@@ -816,7 +821,7 @@ impl RepoTab {
             DiffTarget::Working { path } => self.file(path).cloned(),
             _ => None,
         };
-        self.local.submit("Loading diff", move |r| Msg::Diff(gen, load_diff(r, &target, file.as_ref(), has_head)));
+        self.local.refresh("Loading diff", move |r| Msg::Diff(gen, load_diff(r, &target, file.as_ref(), has_head)));
     }
 
     // ------------------------------------------------------------ per-frame
@@ -1099,7 +1104,7 @@ impl RepoTab {
         self.request_shelves();
         self.request_history();
         // Incoming files depend on HEAD; recompute without hitting the network.
-        self.net.submit("Comparing with server", |r| {
+        self.net.refresh("Comparing with server", |r| {
             if r.current_op() != RepoOp::None {
                 return Msg::Incoming(Err("operation in progress".into()));
             }
@@ -1210,13 +1215,16 @@ impl RepoTab {
     pub(super) fn on_sync(&mut self, outcome: SyncOutcome) {
         match outcome {
             SyncOutcome::UpToDate => self.toast("You already have the latest version."),
+            SyncOutcome::KeptLocal { commits, paths } => {
+                self.toast(format!("Project synced ({commits} new changes). Kept your local work in {}.", paths.join(", ")));
+            }
             SyncOutcome::Updated { commits } => self.toast(format!("Got latest: {commits} new change(s) from the server.")),
             SyncOutcome::NoUpstream => self.toast("This branch isn't on the server yet — submit or push to publish it."),
             SyncOutcome::Blocked { overlap } => self.dialog = Some(Dialog::SyncBlocked(overlap)),
             SyncOutcome::Conflicts => {
                 self.center = CenterTab::Pending;
                 self.toast(
-                    "Some files were changed both by you and on the server. Resolve the conflicts in the Pending tab, then press Continue.",
+                    "Choose a version for each conflicted file in Pending. Press Continue if the merge or rebase is still in progress.",
                 );
             }
         }
@@ -1260,8 +1268,14 @@ impl RepoTab {
                 let job = if bin.is_some() { super::binaries::SYNC_JOB } else { "Shelving and getting latest" };
                 self.local.submit(job, move |r| {
                     let res = (|| {
+                        if let Some(cfg) = &bin {
+                            crate::binaries::sync::require_editor_closed(cfg)?;
+                        }
                         let files = fresh_statuses(r, &paths)?;
-                        let mut all = paths.clone();
+                        if files.is_empty() || files.iter().any(|f| f.submodule || f.kind == ChangeKind::Conflict) {
+                            return Err("The overlapping changes have changed. Refresh and run Get Latest again.".into());
+                        }
+                        let mut all: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
                         all.extend(files.iter().filter_map(|f| f.orig_path.clone()));
                         let shelf = r.create_shelf(&all, &format!("My edits set aside to get latest on {branch}")).map_err(es)?;
                         r.revert_files(&files).map_err(es)?;
@@ -1404,9 +1418,20 @@ impl RepoTab {
             Action::Resolve(path, side) => {
                 let Some(f) = self.file(&path).cloned() else { return };
                 let op = self.op();
+                if side.exists(&f, op) {
+                    self.handle(Action::ApplyResolution(f, side, op), settings);
+                } else {
+                    self.dialog = Some(Dialog::Confirm {
+                        title: side.label(&f, op).into(),
+                        body: format!("Remove {path} from the working folder and stage its deletion?"),
+                        action: Action::ApplyResolution(f, side, op),
+                    });
+                }
+            }
+            Action::ApplyResolution(f, side, op) => {
                 self.local.submit("Resolving", move |r| Msg::Done {
                     title: "Resolve".into(),
-                    result: r.resolve_take(&f, side, op).map(|_| OpOk::Message(format!("Resolved {}", f.path))).map_err(es),
+                    result: r.resolve_take(&f, side, op).map(|_| OpOk::Message(format!("{} — {}", side.label(&f, op), f.path))).map_err(es),
                     net: false,
                 });
             }
@@ -1557,7 +1582,7 @@ impl RepoTab {
                 }
                 self.selected_commit = Some(id.clone());
                 self.commit_detail = None;
-                self.local.submit("Loading change", move |r| Msg::CommitDetail(r.commit_detail(&id).map_err(es)));
+                self.local.refresh("Loading change", move |r| Msg::CommitDetail(r.commit_detail(&id).map_err(es)));
             }
             Action::RevertCommit(id, merge) => {
                 self.dialog = Some(Dialog::Confirm {
@@ -1661,7 +1686,7 @@ impl RepoTab {
                 self.selected_shelf = Some(refname.clone());
                 if let Some(s) = self.shelves.iter().find(|s| s.refname == refname).cloned() {
                     if !self.shelf_files.contains_key(&s.id) {
-                        self.local.submit("Loading shelf", move |r| Msg::ShelfFiles(s.id.clone(), r.shelf_files(&s).map_err(es)));
+                        self.local.refresh("Loading shelf", move |r| Msg::ShelfFiles(s.id.clone(), r.shelf_files(&s).map_err(es)));
                     }
                 }
             }
@@ -2027,7 +2052,9 @@ fn failure_summary(what: &str, failed: &[(String, String)]) -> String {
 pub fn hint_for(err: &str) -> Option<&'static str> {
     let e = err.to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| e.contains(n));
-    if has(&["index.lock"]) {
+    if e.contains("object does not exist on the server") && has(&["smudge", "lfs"]) {
+        Some("The LFS server is missing an asset required by this revision. Send the asset path and object ID below to the repository maintainer so they can restore it.")
+    } else if has(&["index.lock"]) {
         Some("Another Git program is working in this project. Wait for it to finish and try again; if it crashed, g4v will offer to remove its lock file.")
     } else if has(&[
         "permission denied",
@@ -2078,10 +2105,12 @@ fn push_with_retry(r: &Repo, mode: PullMode) -> Result<String, String> {
         PushOutcome::Rejected(_) => {
             let dirty: Vec<String> = r.status().map(|s| s.files.into_iter().map(|f| f.path).collect()).unwrap_or_default();
             match r.sync(mode, &dirty).map_err(es)? {
-                SyncOutcome::Updated { .. } | SyncOutcome::UpToDate => match r.push_current().map_err(es)? {
-                    PushOutcome::Pushed => Ok("The server had newer changes; got latest and uploaded.".into()),
-                    PushOutcome::Rejected(e) => Err(format!("The server keeps rejecting the upload: {e}")),
-                },
+                SyncOutcome::Updated { .. } | SyncOutcome::UpToDate | SyncOutcome::KeptLocal { .. } => {
+                    match r.push_current().map_err(es)? {
+                        PushOutcome::Pushed => Ok("The server had newer changes; got latest and uploaded.".into()),
+                        PushOutcome::Rejected(e) => Err(format!("The server keeps rejecting the upload: {e}")),
+                    }
+                }
                 SyncOutcome::Conflicts => {
                     Err("Someone else changed the same files. Resolve the conflicts in the Pending tab, press Continue, then Push.".into())
                 }

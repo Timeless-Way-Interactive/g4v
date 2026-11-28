@@ -43,6 +43,8 @@ pub struct FileStatus {
     pub y: char,
     pub untracked: bool,
     pub submodule: bool,
+    /// Mode and object ID for index stages 2 and 3, captured when the conflict is displayed.
+    pub sides: Option<Box<[(String, String); 2]>>,
 }
 
 impl FileStatus {
@@ -181,12 +183,22 @@ pub fn parse_porcelain_v2(bytes: &[u8]) -> (BranchStatus, Vec<FileStatus>, u32) 
                         y: xy.get(1).copied().unwrap_or('U'),
                         untracked: false,
                         submodule: parts[2].starts_with('S'),
+                        sides: Some(Box::new([(parts[4].into(), parts[8].into()), (parts[5].into(), parts[9].into())])),
                     });
                 }
             }
             Some('?') => {
                 let path = line[2.min(line.len())..].to_string();
-                files.push(FileStatus { path, orig_path: None, kind: ChangeKind::Add, x: '?', y: '?', untracked: true, submodule: false });
+                files.push(FileStatus {
+                    path,
+                    orig_path: None,
+                    kind: ChangeKind::Add,
+                    x: '?',
+                    y: '?',
+                    untracked: true,
+                    submodule: false,
+                    sides: None,
+                });
             }
             _ => {}
         }
@@ -213,7 +225,7 @@ fn ordinary(xy: &str, sub: &str, path: String, orig: Option<String>) -> FileStat
     } else {
         ChangeKind::Edit
     };
-    FileStatus { path, orig_path: orig, kind, x, y, untracked: false, submodule: sub.starts_with('S') }
+    FileStatus { path, orig_path: orig, kind, x, y, untracked: false, submodule: sub.starts_with('S'), sides: None }
 }
 
 impl Repo {

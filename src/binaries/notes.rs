@@ -60,7 +60,7 @@ pub struct CommitNote {
 /// Fetches the notes ref from `remote`. `Ok(false)` when the server has no such ref yet (CI hasn't written any).
 pub fn fetch(repo: &Repo, remote: &str, notes_ref: &str) -> GitResult<bool> {
     let spec = format!("+{notes_ref}:{notes_ref}");
-    match repo.git().args(["fetch", "--quiet", "--no-tags"]).arg(remote).arg(&spec).quiet().run() {
+    match repo.git().args(["fetch", "--no-recurse-submodules", "--quiet", "--no-tags"]).arg(remote).arg(&spec).quiet().run() {
         Ok(_) => Ok(true),
         Err(e) if e.stderr.contains("couldn't find remote ref") => Ok(false),
         Err(e) => Err(e),

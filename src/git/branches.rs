@@ -288,22 +288,27 @@ impl Repo {
     /// ones the project marks optional (see [`super::submodules`]): those are updated only where already checked
     /// out, so a teammate without access to a private one is never blocked by it.
     pub fn update_submodules_if_any(&self) -> GitResult<()> {
+        self.update_submodules_except(&Default::default())
+    }
+
+    pub(crate) fn update_submodules_except(&self, keep: &std::collections::HashSet<String>) -> GitResult<()> {
         if !self.root().join(".gitmodules").exists() {
             return Ok(());
         }
         let optional = super::submodules::optional(self.root());
-        if optional.is_empty() {
+        if optional.is_empty() && keep.is_empty() {
             self.git().args(["submodule", "update", "--init", "--recursive"]).run()?;
             return Ok(());
         }
         let listing = self
             .git()
-            .args(["config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"])
+            .args(["config", "-z", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"])
             .ok_codes(&[0, 1])
             .quiet()
             .run()?
             .text();
-        let all = super::submodules::parse_paths(&listing);
+        let mut all = super::submodules::parse_paths(&listing);
+        all.retain(|p| !keep.contains(p));
         let (required, present) = super::submodules::split(self.root(), &all, &optional);
         if !required.is_empty() {
             self.git().args(["submodule", "update", "--init", "--recursive", "--"]).args(&required).run()?;

@@ -36,6 +36,10 @@ pub enum SyncOutcome {
     Updated {
         commits: u32,
     },
+    KeptLocal {
+        commits: u32,
+        paths: Vec<String>,
+    },
     /// The current branch has never been published.
     NoUpstream,
     /// Local edits touch files that were also changed on the server.
@@ -57,6 +61,33 @@ pub enum PushOutcome {
 pub enum Side {
     Mine,
     Theirs,
+}
+
+impl Side {
+    fn stage_index(self, op: RepoOp) -> usize {
+        usize::from((self == Side::Theirs) != (op == RepoOp::Rebase))
+    }
+
+    pub fn exists(self, f: &FileStatus, op: RepoOp) -> bool {
+        if self.stage_index(op) == 0 {
+            f.conflict_ours_exists()
+        } else {
+            f.conflict_theirs_exists()
+        }
+    }
+
+    pub fn label(self, f: &FileStatus, op: RepoOp) -> &'static str {
+        match (op, self, self.exists(f, op)) {
+            (RepoOp::Merge | RepoOp::Rebase, Side::Mine, true) => "Keep my version",
+            (RepoOp::Merge | RepoOp::Rebase, Side::Mine, false) => "Keep my deletion",
+            (RepoOp::Merge | RepoOp::Rebase, Side::Theirs, true) => "Use incoming version",
+            (RepoOp::Merge | RepoOp::Rebase, Side::Theirs, false) => "Accept incoming deletion",
+            (_, Side::Mine, true) => "Keep current version",
+            (_, Side::Mine, false) => "Keep current deletion",
+            (_, Side::Theirs, true) => "Use applied version",
+            (_, Side::Theirs, false) => "Apply deletion",
+        }
+    }
 }
 
 /// Is `err` a "the server has newer commits" push rejection?
@@ -86,7 +117,7 @@ impl Repo {
     /// Fetches the default remote (branches, tags and shared shelves).
     pub fn fetch(&self) -> GitResult<Option<String>> {
         let Some(remote) = self.default_remote() else { return Ok(None) };
-        self.git().args(["fetch", "--prune", "--quiet"]).arg(&remote).quiet().run()?;
+        self.git().args(["fetch", "--no-recurse-submodules", "--prune", "--quiet"]).arg(&remote).quiet().run()?;
         let _ = self.fetch_shelves(&remote);
         Ok(Some(remote))
     }
@@ -250,24 +281,30 @@ impl Repo {
             return Err(user_error("sync", "Finish resolving the current merge/rebase before getting latest."));
         }
         let behind = status.branch.behind;
+        let modules = self.sync_modules(&status)?;
         if behind == 0 {
-            self.update_submodules_if_any()?;
+            self.update_submodules_except(&modules.keep)?;
+            if !modules.keep.is_empty() {
+                return Ok(SyncOutcome::KeptLocal { commits: 0, paths: modules.kept_paths() });
+            }
             return Ok(SyncOutcome::UpToDate);
         }
         let incoming: HashSet<String> = self.incoming_files()?.into_iter().collect();
-        let local = status.files.iter().flat_map(|f| std::iter::once(&f.path).chain(f.orig_path.as_ref()));
-        let mut overlap: Vec<String> = dirty.iter().chain(local).filter(|p| incoming.contains(*p)).cloned().collect();
-        overlap.sort();
-        overlap.dedup();
+        modules.check_target(self, "@{upstream}")?;
+        let overlap = modules.overlap(&status, dirty, &incoming);
         if !overlap.is_empty() {
             return Ok(SyncOutcome::Blocked { overlap });
         }
         let res = if status.branch.ahead == 0 {
-            self.git().args(["merge", "--ff-only", "@{upstream}"]).run().map(|_| ())
+            self.git().args(["-c", "submodule.recurse=false", "merge", "--ff-only", "@{upstream}"]).run().map(|_| ())
         } else {
             match mode {
-                PullMode::Rebase => self.git().args(["rebase", "--autostash", "@{upstream}"]).run().map(|_| ()),
-                PullMode::Merge => self.git().args(["merge", "--no-edit", "--autostash", "@{upstream}"]).run().map(|_| ()),
+                PullMode::Rebase => {
+                    self.git().args(["-c", "submodule.recurse=false", "rebase", "--autostash", "@{upstream}"]).run().map(|_| ())
+                }
+                PullMode::Merge => {
+                    self.git().args(["-c", "submodule.recurse=false", "merge", "--no-edit", "--autostash", "@{upstream}"]).run().map(|_| ())
+                }
             }
         };
         if let Err(e) = res {
@@ -277,32 +314,39 @@ impl Repo {
             }
             return Err(e);
         }
-        self.update_submodules_if_any()?;
+        // Git can finish a rebase successfully and still leave conflicts while
+        // reapplying its autostash. Those paths also need the conflict picker.
+        if status.branch.ahead > 0 && self.status()?.has_conflicts() {
+            return Ok(SyncOutcome::Conflicts);
+        }
+        self.update_submodules_except(&modules.keep)?;
+        if !modules.keep.is_empty() {
+            return Ok(SyncOutcome::KeptLocal { commits: behind, paths: modules.kept_paths() });
+        }
         Ok(SyncOutcome::Updated { commits: behind })
     }
 
     /// Resolves a conflicted file by taking one complete side.
     pub fn resolve_take(&self, f: &FileStatus, side: Side, op: RepoOp) -> GitResult<()> {
         let status = self.status()?;
-        let f = status
+        let current = status
             .find(&f.path)
             .filter(|f| f.kind == super::status::ChangeKind::Conflict)
             .ok_or_else(|| user_error("resolve", "This file is no longer conflicted. Refresh the project before resolving."))?;
-        if status.op != op {
+        if status.op != op || f != current {
             return Err(user_error("resolve", "The operation changed since this conflict was displayed. Refresh the project."));
         }
+        if f.submodule {
+            return Err(user_error("resolve", "Resolve this submodule pin in Git, then refresh the parent project."));
+        }
+        let index = side.stage_index(op);
+        let (mode, oid) = &f.sides.as_ref().ok_or_else(|| user_error("resolve", "Refresh the conflict before choosing a version."))?[index];
         self.create_shelf(std::slice::from_ref(&f.path), &format!("{}before resolving {}", super::shelf::BACKUP_TAG, f.path))?;
-        // During a rebase git's "ours" is the upstream and "theirs" is my commit.
-        let use_ours = match (op, side) {
-            (RepoOp::Rebase, Side::Mine) => false,
-            (RepoOp::Rebase, Side::Theirs) => true,
-            (_, Side::Mine) => true,
-            (_, Side::Theirs) => false,
-        };
-        let exists = if use_ours { f.conflict_ours_exists() } else { f.conflict_theirs_exists() };
-        if exists {
-            self.git().args(["checkout", if use_ours { "--ours" } else { "--theirs" }, "--"]).arg(&f.path).run()?;
-            self.git().args(["add", "--"]).arg(&f.path).run()?;
+        if side.exists(f, op) {
+            self.git().args(["checkout", if index == 0 { "--ours" } else { "--theirs" }, "--"]).arg(&f.path).run()?;
+            // Stage the exact selected blob (including LFS pointer and mode). Re-cleaning
+            // the working file could stage different bytes if a filter or editor changes it.
+            self.git().args(["update-index", "--add", "--cacheinfo", mode, oid, &f.path]).run()?;
         } else {
             self.git().args(["rm", "-q", "-f", "--"]).arg(&f.path).run()?;
         }

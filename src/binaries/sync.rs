@@ -43,12 +43,14 @@ pub enum BinSyncOutcome {
     },
     UpToDate {
         waiting: usize,
+        kept: Vec<String>,
     },
     /// Moved by `moved` commits (negative: back to the newest build) and/or installed build `key`.
     Synced {
         moved: i64,
         installed: Option<String>,
         waiting: usize,
+        kept: Vec<String>,
     },
     /// No commit on the branch has a downloadable build.
     NoBuild {
@@ -317,51 +319,22 @@ fn is_ancestor(repo: &Repo, a: &str, b: &str) -> bool {
     repo.git().args(["merge-base", "--is-ancestor", a, b]).ok_codes(&[0]).quiet().run().is_ok()
 }
 
-fn has_submodules(repo: &Repo) -> bool {
-    repo.abs(".gitmodules").exists()
-}
-
-/// `git submodule status --recursive`: (flag, sha, path) per submodule.
-fn submodule_status(repo: &Repo) -> Result<Vec<(char, String, String)>, String> {
-    if !has_submodules(repo) {
-        return Ok(Vec::new());
-    }
-    let out = repo.git().args(["submodule", "status", "--recursive"]).quiet().run().map_err(|e| e.to_string())?;
-    Ok(out
-        .text()
-        .lines()
-        .filter_map(|l| {
-            let flag = l.chars().next()?;
-            let rest = &l[flag.len_utf8()..];
-            let mut it = rest.split_whitespace();
-            let sha = it.next()?.to_string();
-            let path = it.next()?.to_string();
-            Some((flag, sha, path))
-        })
-        .collect())
-}
-
 fn git_in(repo: &Repo, dir: &Path, args: &[&str]) -> Result<String, String> {
     repo.git().arg("-C").arg(dir).args(args).quiet().run().map(|o| o.text().trim().to_string()).map_err(|e| e.to_string())
 }
 
-fn record_submodules(repo: &Repo) -> Result<Vec<SubState>, String> {
+fn record_submodules(repo: &Repo, keep: &std::collections::HashSet<String>) -> Result<Vec<SubState>, String> {
     let mut v = Vec::new();
-    for (flag, sha, path) in submodule_status(repo)? {
-        if flag == '-' {
+    for (flag, _, path) in repo.module_states().map_err(|e| e.to_string())? {
+        if flag == '-' || keep.iter().any(|p| p == &path || path.starts_with(&format!("{p}/"))) {
             continue;
         }
         let dir = repo.abs(&path);
-        let head = git_in(repo, &dir, &["rev-parse", "HEAD"]).unwrap_or(sha);
+        let head = git_in(repo, &dir, &["rev-parse", "HEAD"])?;
         let branch = git_in(repo, &dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().filter(|b| !b.is_empty());
         v.push(SubState { path, head, branch });
     }
     Ok(v)
-}
-
-/// The shared routine, so optional (private) submodules are never initialized for someone without access.
-fn update_submodules(repo: &Repo) -> Result<(), String> {
-    repo.update_submodules_if_any().map_err(|e| e.to_string())
 }
 
 /// Puts submodules back on the branches they were on, where that branch's tip is what's now checked out.
@@ -375,22 +348,12 @@ fn reattach(repo: &Repo, subs: &[SubState]) {
             continue;
         };
         if head == tip {
-            let _ = git_in(repo, &dir, &["switch", "--quiet", b]);
+            let _ = git_in(repo, &dir, &["switch", "--no-recurse-submodules", "--quiet", b]);
         }
     }
 }
 
-/// Why this is a programmer's workspace: edits under `source_paths` (in whichever repository holds them) or a
-/// submodule whose checked-out commit isn't its pin. The superproject's own status can't see either: a clean
-/// submodule that's three local commits ahead, or an edit inside one, look the same as no change at all.
-fn programmer_reason(repo: &Repo, cfg: &BinariesConfig) -> Result<Option<String>, String> {
-    for (flag, _, path) in submodule_status(repo)? {
-        match flag {
-            '+' => return Ok(Some(format!("{path} is not at the commit the project pins (you have local work there)"))),
-            'U' => return Ok(Some(format!("{path} has a merge conflict"))),
-            _ => {}
-        }
-    }
+fn source_edit_reason(repo: &Repo, cfg: &BinariesConfig) -> Result<Option<String>, String> {
     for p in &cfg.source_paths {
         let abs = resolve_inside(repo.root(), p)?;
         if !abs.exists() {
@@ -399,12 +362,25 @@ fn programmer_reason(repo: &Repo, cfg: &BinariesConfig) -> Result<Option<String>
         // Run from inside the path, so git answers for whichever repository (superproject or submodule) holds it.
         let dir = if abs.is_dir() { abs.clone() } else { abs.parent().map(Path::to_path_buf).unwrap_or_default() };
         let spec = abs.to_string_lossy().into_owned();
-        let changed = git_in(repo, &dir, &["status", "--porcelain", "--untracked-files=normal", "--", &spec]).is_ok_and(|o| !o.is_empty());
+        // A clean plugin at another published commit is handled by the pin update.
+        // Unpublished commits are handled by sync_modules, and edits still count here.
+        let entries =
+            git_in(repo, &dir, &["status", "--porcelain=v2", "-z", "--untracked-files=normal", "--ignore-submodules=none", "--", &spec])?;
+        let changed = entries.split('\0').any(|entry| !entry.is_empty() && !entry.starts_with("1 .M SC.. "));
         if changed {
             return Ok(Some(format!("you have local changes under {p}")));
         }
     }
     Ok(None)
+}
+
+pub fn require_editor_closed(cfg: &BinariesConfig) -> Result<(), String> {
+    let busy = running(&cfg.block_if_running);
+    if busy.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Close {} first, then Get Latest again.", busy.join(" and ")))
+    }
 }
 
 /// Names from `wanted` that are running now (case-insensitive).
@@ -508,11 +484,22 @@ pub fn rollback(repo: &Repo, cfg: &BinariesConfig, txn: &Txn, report: Report) ->
         let head = repo.run(&["rev-parse", "HEAD"]).map_err(|e| e.to_string())?;
         if head != txn.old_head {
             repo.git()
-                .args(["reset", "--keep", &txn.old_head])
+                .args(["reset", "--keep", "--no-recurse-submodules", &txn.old_head])
                 .run()
                 .map_err(|e| format!("Could not move the branch back to {}: {e}", &txn.old_head[..txn.old_head.len().min(10)]))?;
         }
-        update_submodules(repo)?;
+        // Restore the checkouts that existed before the move, including off-pin heads.
+        // Initializing modules here would retry the very clone or LFS download that failed.
+        for s in &txn.submodules {
+            let dir = resolve_inside(repo.root(), &s.path)?;
+            if !dir.join(".git").exists() {
+                return Err(format!("Could not restore {} because its checkout is missing.", s.path));
+            }
+            if git_in(repo, &dir, &["rev-parse", "HEAD"])? != s.head {
+                git_in(repo, &dir, &["switch", "--no-recurse-submodules", "--detach", &s.head])
+                    .map_err(|e| format!("Could not restore {}: {e}", s.path))?;
+            }
+        }
         reattach(repo, &txn.submodules);
     }
     if txn.deps_ran || txn.phase == Phase::DepsIncomplete || setup_needed(repo, cfg, "HEAD") {
@@ -583,12 +570,14 @@ pub fn get_latest(
         Vec::new()
     };
     let ready = plan::candidates(&chain, MAX_CANDIDATES);
+    let modules = repo.sync_modules(&st).map_err(|e| e.to_string())?;
     let facts = Facts {
         head: head.clone(),
         ahead: st.branch.ahead,
-        programmer: programmer_reason(repo, cfg)?,
+        programmer: modules.local_code.clone().or(source_edit_reason(repo, cfg)?),
         have_index,
         installed_key: install::installed(repo.root(), cfg).map(|m| m.key),
+        needs_checkout: modules.needs_checkout,
         head_is_ancestor_of: ready.iter().map(|(_, c)| is_ancestor(repo, &head, &c.commit)).collect(),
         is_ancestor_of_head: ready.iter().map(|(_, c)| is_ancestor(repo, &c.commit, &head)).collect(),
         chain: chain.clone(),
@@ -600,7 +589,7 @@ pub fn get_latest(
             if setup_needed(repo, cfg, "HEAD") {
                 run_setup_for(repo, cfg, "HEAD", report)?;
             }
-            return Ok(BinSyncOutcome::UpToDate { waiting: plan::waiting_above(&chain, &head) });
+            return Ok(BinSyncOutcome::UpToDate { waiting: plan::waiting_above(&chain, &head), kept: modules.kept_paths() });
         }
         Plan::NoBuild => return Ok(BinSyncOutcome::NoBuild { building: plan::building(&chain) }),
         Plan::Go(c) => c,
@@ -617,6 +606,7 @@ pub fn get_latest(
             chosen = Some((cand, None));
             break;
         }
+        require_editor_closed(cfg)?;
         match install::prepare(cfg, &cand.note, src, cache, &staging_dir(repo), report) {
             Ok(staged) => {
                 chosen = Some((cand, Some(staged)));
@@ -631,8 +621,18 @@ pub fn get_latest(
     }
     let Some((cand, staged)) = chosen else { return Ok(BinSyncOutcome::NoBuild { building: plan::building(&chain) }) };
 
+    // An artist may keep working while a large editor build downloads. Plan the
+    // checkout against the index and child worktrees we are actually about to move.
+    let current = repo.status().map_err(|e| e.to_string())?;
+    if current.branch != st.branch || current.has_conflicts() || current.op != st.op {
+        return Err("The branch changed during Get Latest. Refresh and try again.".into());
+    }
+    let modules = repo.sync_modules(&current).map_err(|e| e.to_string())?;
+    if modules.local_code.is_some() || source_edit_reason(repo, cfg)?.is_some() {
+        return Err("Local source work changed during Get Latest. Run it again to sync this checkout.".into());
+    }
     let busy = running(&cfg.block_if_running);
-    if !busy.is_empty() && staged.is_some() {
+    if !busy.is_empty() && (staged.is_some() || modules.required_checkout.is_some()) {
         let _ = std::fs::remove_dir_all(staging_dir(repo));
         return Err(format!("Close {} first, then Get Latest again.", busy.join(" and ")));
     }
@@ -640,10 +640,9 @@ pub fn get_latest(
         let diff =
             repo.git().args(["diff", "--name-only", "-z", "--no-renames", &head, &cand.commit]).quiet().run().map_err(|e| e.to_string())?;
         let changed: std::collections::HashSet<String> = crate::git::split_nul(&diff.stdout).into_iter().collect();
-        let mut overlap: Vec<String> = dirty.iter().filter(|p| changed.contains(*p)).cloned().collect();
+        modules.check_target(repo, &cand.commit).map_err(|e| e.to_string())?;
+        let overlap = modules.overlap(&current, dirty, &changed);
         if !overlap.is_empty() {
-            overlap.sort();
-            overlap.dedup();
             let _ = std::fs::remove_dir_all(staging_dir(repo));
             return Ok(BinSyncOutcome::Blocked { overlap });
         }
@@ -654,7 +653,7 @@ pub fn get_latest(
         target: cand.commit.clone(),
         key: staged.as_ref().map(|s| s.manifest.key.clone()),
         old_head: head.clone(),
-        submodules: record_submodules(repo)?,
+        submodules: record_submodules(repo, &modules.keep)?,
         deps_ran: false,
     };
     save_txn(repo, &txn)?;
@@ -663,17 +662,15 @@ pub fn get_latest(
             Movement::Stay => {}
             Movement::Forward => {
                 report("Updating files…".into());
-                repo.git().args(["merge", "--ff-only", &cand.commit]).run().map_err(|e| e.to_string())?;
+                repo.git().args(["-c", "submodule.recurse=false", "merge", "--ff-only", &cand.commit]).run().map_err(|e| e.to_string())?;
             }
             Movement::Back => {
                 report("Going back to the newest change that has a build…".into());
-                repo.git().args(["reset", "--keep", &cand.commit]).run().map_err(|e| e.to_string())?;
+                repo.git().args(["reset", "--keep", "--no-recurse-submodules", &cand.commit]).run().map_err(|e| e.to_string())?;
             }
         }
-        if cand.movement != Movement::Stay {
-            update_submodules(repo)?;
-            reattach(repo, &txn.submodules);
-        }
+        repo.update_submodules_except(&modules.keep).map_err(|e| e.to_string())?;
+        reattach(repo, &txn.submodules);
         if setup_needed(repo, cfg, &cand.commit) {
             txn.phase = Phase::Deps;
             txn.deps_ran = true;
@@ -690,7 +687,7 @@ pub fn get_latest(
     })();
     if let Err(e) = result {
         return match rollback(repo, cfg, &txn, report) {
-            Ok(()) => Err(format!("{e}\n\nNothing changed: the previous version is back.")),
+            Ok(()) => Err(format!("{e}\n\nThe previous version is back. A newly cloned submodule may still have an incomplete checkout.")),
             Err(r) => Err(format!("{e}\n\nPutting the previous version back also failed:\n{r}")),
         };
     }
@@ -705,7 +702,12 @@ pub fn get_latest(
         Movement::Forward => count(&head, &cand.commit),
         Movement::Back => -count(&cand.commit, &head),
     };
-    Ok(BinSyncOutcome::Synced { moved, installed: staged.map(|s| s.manifest.key), waiting: plan::waiting_above(&chain, &cand.commit) })
+    Ok(BinSyncOutcome::Synced {
+        moved,
+        installed: staged.map(|s| s.manifest.key),
+        waiting: plan::waiting_above(&chain, &cand.commit),
+        kept: modules.kept_paths(),
+    })
 }
 
 // ------------------------------------------------------------------ launch
@@ -763,8 +765,16 @@ fn check_launch_files(repo: &Repo, cfg: &BinariesConfig) -> Result<(), LaunchPro
     // turn a damaged install into "someone's own build" that skips every check below.
     let record = |rel: &str| resolve_inside(repo.root(), rel).is_ok_and(|p| p.is_file());
     let managed = record(&cfg.installed_manifest()) || record(&cfg.marker);
-    if !managed || programmer_reason(repo, cfg).ok().flatten().is_some() {
+    if !managed || source_edit_reason(repo, cfg).ok().flatten().is_some() {
         return Ok(());
+    }
+    let status = repo.status().map_err(|e| LaunchProblem { message: e.to_string(), fix: LaunchFix::None })?;
+    let modules = repo.sync_modules(&status).map_err(|e| LaunchProblem { message: e.to_string(), fix: LaunchFix::None })?;
+    if modules.local_code.is_some() {
+        return Ok(());
+    }
+    if let Some(path) = modules.required_checkout {
+        return problem(format!("Get Latest to align {path} with the installed editor."), LaunchFix::GetLatest);
     }
     let Some(installed) = install::installed(repo.root(), cfg) else {
         return problem("the installed editor is incomplete or damaged (files are missing or changed)", LaunchFix::Repair);

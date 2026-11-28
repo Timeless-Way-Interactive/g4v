@@ -469,9 +469,10 @@ fn main() {
     let has = |f: &str| args.iter().any(|a| a == f);
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     let uninstall_mode = has("--uninstall");
+    let upgrade = has("--upgrade");
     let mut opts = Options {
         dir: value("--dir").map(PathBuf::from).unwrap_or_else(default_dir),
-        start_menu: !has("--no-shortcuts"),
+        start_menu: !upgrade && !has("--no-shortcuts"),
         desktop: false,
         register: !has("--no-register"),
     };
@@ -485,7 +486,7 @@ fn main() {
         return;
     }
 
-    opts.desktop = true;
+    opts.desktop = !upgrade;
     let app = SetupApp {
         page: if uninstall_mode { Page::UninstallConfirm } else { Page::Welcome },
         dir_text: opts.dir.display().to_string(),
