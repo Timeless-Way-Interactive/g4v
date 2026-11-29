@@ -304,6 +304,41 @@ fn a_manifest_that_writes_outside_its_install_roots_is_refused() {
 }
 
 #[test]
+fn a_build_may_write_to_an_install_folder_its_own_commit_adds() {
+    // The artist is behind the commit that added a folder to install_roots, and every newer build ships files there.
+    let w = World::new();
+    std::fs::create_dir_all(w.seed.join(".g4v")).unwrap();
+    std::fs::write(w.seed.join(".gitignore"), "bin/
+plug/
+").unwrap();
+    std::fs::write(
+        w.seed.join(".g4v/binaries.toml"),
+        "notes_ref = \"refs/notes/binaries\"
+release_repo = \"o/r\"
+install_roots = [\"bin\", \"plug\"]
+         marker = \"bin/.binkey\"
+source_paths = [\"src\"]
+launch = [\"bin/app.exe\"]
+",
+    )
+    .unwrap();
+    git(&w.seed, &["add", "-A"]);
+    git(&w.seed, &["commit", "-m", "c4 widen install roots"]);
+    let c4 = git(&w.seed, &["rev-parse", "HEAD"]);
+    git(&w.seed, &["push", "origin", "main"]);
+    let n = w.publish("k2", &[("bin/app.exe", "app v2"), ("plug/fsr.dll", "fsr")]);
+    w.note(&c4, &n);
+    let r = w.clone("artist");
+    git(r.root(), &["reset", "--hard", &w.c[2]]);
+    let cfg = config(false); // the workspace's config: install_roots = ["bin"]
+    let out = get_latest(&w, &r, &cfg).unwrap();
+    assert!(matches!(out, BinSyncOutcome::Synced { moved: 1, .. }), "{out:?}");
+    assert_eq!(head(&r), c4);
+    assert_eq!(read(&r, "plug/fsr.dll"), "fsr");
+    assert_eq!(read(&r, "bin/.binkey"), "k2");
+}
+
+#[test]
 fn local_edits_that_the_move_would_overwrite_stop_before_anything_changes() {
     let w = World::standard();
     let r = w.clone("artist");

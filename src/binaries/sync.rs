@@ -17,7 +17,7 @@
 //! Everything that changes the workspace holds an exclusive lock (`.git/g4v/binaries.lock`) from recovery to
 //! cleanup, so a second g4v window can't roll back an install the first one is still making.
 
-use super::config::BinariesConfig;
+use super::config::{BinariesConfig, CONFIG_PATH};
 use super::install::{self, Manifest, PrepareError, Report, Staged};
 use super::notes::{self, NoteState};
 use super::paths::resolve_inside;
@@ -530,6 +530,28 @@ fn recover_locked(repo: &Repo, cfg: &BinariesConfig, report: Report) -> Result<b
 
 // ------------------------------------------------------------------ get latest
 
+/// The config a build is checked and installed against: the one in the workspace, with the install folders the
+/// target commit's own config adds. A build is made for the commit it's noted on, so a commit that ships files in a
+/// new folder (and lists that folder in the same change) must not be refused by a workspace that hasn't pulled the
+/// change yet. This grants nothing new: Get Latest is about to check that commit out and run its post_sync step.
+/// Only install_roots are taken, and only from a config that passes the same validation as the workspace's.
+fn config_for_target(repo: &Repo, cfg: &BinariesConfig, cand: &Candidate) -> BinariesConfig {
+    let mut merged = cfg.clone();
+    if cand.movement == Movement::Stay {
+        return merged;
+    }
+    let spec = format!("{}:{CONFIG_PATH}", cand.commit);
+    let Ok(out) = repo.git().args(["show", &spec]).quiet().run() else { return merged };
+    let Ok(text) = std::str::from_utf8(super::strip_bom(&out.stdout)) else { return merged };
+    let Ok(target) = BinariesConfig::parse(text) else { return merged };
+    for root in target.install_roots {
+        if !merged.install_roots.iter().any(|r| r.eq_ignore_ascii_case(&root)) {
+            merged.install_roots.push(root);
+        }
+    }
+    merged
+}
+
 pub fn get_latest(
     repo: &Repo,
     cfg: &BinariesConfig,
@@ -607,7 +629,8 @@ pub fn get_latest(
             break;
         }
         require_editor_closed(cfg)?;
-        match install::prepare(cfg, &cand.note, src, cache, &staging_dir(repo), report) {
+        let target_cfg = config_for_target(repo, cfg, &cand);
+        match install::prepare(&target_cfg, &cand.note, src, cache, &staging_dir(repo), report) {
             Ok(staged) => {
                 chosen = Some((cand, Some(staged)));
                 break;
@@ -681,7 +704,7 @@ pub fn get_latest(
             std::fs::write(new_manifest_path(repo), &staged.manifest_bytes).map_err(|e| e.to_string())?;
             txn.phase = Phase::Swapping;
             save_txn(repo, &txn)?;
-            install::swap(repo.root(), cfg, staged, &backup_dir(repo), report)?;
+            install::swap(repo.root(), &config_for_target(repo, cfg, &cand), staged, &backup_dir(repo), report)?;
         }
         Ok(())
     })();
