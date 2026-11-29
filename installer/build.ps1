@@ -14,7 +14,7 @@ $installer = Join-Path $root 'installer'
 function Get-PinnedFile($pin, [string]$cache) {
     $file = Join-Path $cache ([IO.Path]::GetFileName($pin.url))
     if (-not (Test-Path $file)) {
-        Write-Output "Downloading $($pin.url)"
+        Write-Host "Downloading $($pin.url)"
         & curl.exe -sSfL -o "$file.part" $pin.url
         if ($LASTEXITCODE -ne 0) { throw "Download failed: $($pin.url)" }
         Move-Item "$file.part" $file -Force
