@@ -308,9 +308,13 @@ fn a_build_may_write_to_an_install_folder_its_own_commit_adds() {
     // The artist is behind the commit that added a folder to install_roots, and every newer build ships files there.
     let w = World::new();
     std::fs::create_dir_all(w.seed.join(".g4v")).unwrap();
-    std::fs::write(w.seed.join(".gitignore"), "bin/
+    std::fs::write(
+        w.seed.join(".gitignore"),
+        "bin/
 plug/
-").unwrap();
+",
+    )
+    .unwrap();
     std::fs::write(
         w.seed.join(".g4v/binaries.toml"),
         "notes_ref = \"refs/notes/binaries\"
