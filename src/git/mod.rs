@@ -17,6 +17,7 @@ pub mod branches;
 pub mod diff;
 pub mod history;
 pub mod lfs;
+pub mod lfs_api;
 pub mod ops;
 pub mod shelf;
 pub mod status;
