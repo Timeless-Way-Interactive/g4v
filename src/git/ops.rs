@@ -260,6 +260,7 @@ impl Repo {
             }
         }
         if !submodules.is_empty() {
+            self.check_submodules_safe()?;
             self.git().args(["submodule", "update", "--init", "--"]).args(&submodules).run()?;
         }
         Ok(())
@@ -471,12 +472,61 @@ pub fn user_error(cmd: &str, msg: &str) -> GitError {
 
 /// Clones `url` into `dest` (including LFS content), then the submodules the project says everyone needs — not
 /// every submodule: a private one in `.g4v/submodules.toml`'s `optional` list would stop the clone for anyone
-/// without access to it.
-pub fn clone(url: &str, dest: &Path, log: &CmdLog) -> GitResult<()> {
-    run_global(&[OsStr::new("clone"), OsStr::new("--"), OsStr::new(url), dest.as_os_str()], None, log)?;
+/// without access to it. Submodules are only downloaded after the project passes `check_submodules_safe`.
+///
+/// Returns warnings about the result the user should see: names that clash on this disk, Git LFS that couldn't be
+/// set up, an outdated Git.
+pub fn clone(url: &str, dest: &Path, log: &CmdLog) -> GitResult<Vec<String>> {
+    run_global(&[OsStr::new("clone"), OsStr::new("--"), OsStr::new(url), dest.as_os_str()], None, log).map_err(explain_clone_error)?;
     let repo = super::Repo::open(dest, log.clone()).map_err(|e| user_error("clone", &e.to_string()))?;
+    let mut warnings = Vec::new();
+
+    let collisions = repo.case_collisions();
+    if !collisions.is_empty() {
+        let shown: Vec<String> = collisions.iter().take(10).map(|g| g.join("  ⇄  ")).collect();
+        let more = if collisions.len() > 10 { format!("\n…and {} more.", collisions.len() - 10) } else { String::new() };
+        warnings.push(format!(
+            "Some files in this project have names that differ only in upper/lower case. This computer's disk treats them as the same file, so only one of each is here and the other will look changed:\n{}{more}\nAsk the team to rename one of each pair.",
+            shown.join("\n")
+        ));
+    }
+
+    // Before submodules, so theirs get real files too.
+    if repo.uses_lfs() {
+        if !repo.lfs_installed() {
+            let how = if cfg!(target_os = "macos") { "`brew install git-lfs` or https://git-lfs.com" } else { "https://git-lfs.com" };
+            warnings.push(format!("This project stores large files with Git LFS, which isn't installed. Art files are small placeholder files until you install it ({how}), restart g4v and use Get Latest."));
+        } else if !lfs_filter_configured(&repo) {
+            // Installed but never set up (Homebrew's git-lfs only prints a reminder): the clone checked out
+            // placeholder files. Set it up the way `git lfs install` documents, then download the real files.
+            let setup = repo.git().args(["lfs", "install"]).run().and_then(|_| repo.git().args(["lfs", "pull"]).run());
+            if let Err(e) = setup {
+                warnings.push(format!("Git LFS couldn't download this project's large files, so some art files are placeholders. Use Get Latest to try again.\n{e}"));
+            }
+        }
+    }
+
     repo.update_submodules_if_any()?;
-    Ok(())
+
+    if let Some(w) = super::git_version().ok().and_then(|v| super::clone_safety::old_git_warning(&v)) {
+        warnings.push(w);
+    }
+    Ok(warnings)
+}
+
+fn lfs_filter_configured(repo: &Repo) -> bool {
+    repo.git().args(["config", "--get", "filter.lfs.process"]).ok_codes(&[0, 1]).quiet().run().is_ok_and(|o| !o.text().trim().is_empty())
+}
+
+/// macOS refuses access to Documents, Desktop, Downloads and removable drives until the user allows it, and Git then
+/// only says "Operation not permitted".
+fn explain_clone_error(mut e: GitError) -> GitError {
+    if cfg!(target_os = "macos") && e.stderr.contains("Operation not permitted") {
+        e.stderr.push_str(
+            "\n\nmacOS didn't let g4v write to that folder. Allow it in System Settings › Privacy & Security › Files and Folders, or clone into a folder in your home folder such as ~/Projects.",
+        );
+    }
+    e
 }
 
 /// Creates a new repository in `dir` with `main` as the default branch.

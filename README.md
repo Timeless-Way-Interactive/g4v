@@ -75,6 +75,14 @@ remotes, stashes, cherry-pick and "back out this change" (revert commit).
   locally, no server configured, a stale `index.lock` left by a crashed tool, LFS not installed, and edits to files
   someone else has locked.
 * **Command log:** every git command g4v runs is listed with its duration and output, so there's nothing hidden.
+* **Safe cloning:** before Git downloads any submodule, at every level, g4v checks the project's `.gitmodules` for the
+  shapes known attacks on Git need (a hidden carriage return in a path, CVE-2025-48384; a submodule placed through a
+  link, CVE-2024-32002; paths into `.git` or outside the project). This doesn't depend on which Git is installed, which
+  matters on a Mac, where Apple's Git trails the security releases. After a clone g4v reports file names that only
+  differ in case (only one of each fits on a macOS or Windows disk), sets up Git LFS if it was installed but never set
+  up so art files aren't left as placeholders, and suggests updating an outdated Git. The clone dialog won't put a
+  project in an iCloud, Dropbox, OneDrive or Google Drive folder without confirmation, and on a Mac it suggests
+  `~/Projects` rather than Documents, which macOS guards with a permission prompt and iCloud often syncs.
 * Multiple repositories in tabs, recent repositories, clone (with submodules and LFS), new repository, dark and light
   themes, and zoom.
 

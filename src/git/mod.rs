@@ -14,6 +14,7 @@
 //!   support staff can always see exactly what was run.
 
 pub mod branches;
+pub mod clone_safety;
 pub mod diff;
 pub mod history;
 pub mod lfs;

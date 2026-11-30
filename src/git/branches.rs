@@ -297,8 +297,7 @@ impl Repo {
         }
         let optional = super::submodules::optional(self.root());
         if optional.is_empty() && keep.is_empty() {
-            self.git().args(["submodule", "update", "--init", "--recursive"]).run()?;
-            return Ok(());
+            return self.init_submodules_checked(&[]);
         }
         let listing = self
             .git()
@@ -311,7 +310,7 @@ impl Repo {
         all.retain(|p| !keep.contains(p));
         let (required, present) = super::submodules::split(self.root(), &all, &optional);
         if !required.is_empty() {
-            self.git().args(["submodule", "update", "--init", "--recursive", "--"]).args(&required).run()?;
+            self.init_submodules_checked(&required)?;
         }
         if !present.is_empty() {
             self.git().args(["submodule", "update", "--recursive", "--"]).args(&present).run()?;

@@ -27,11 +27,15 @@ enum GlobalDialog {
         parent: String,
         name: String,
         name_edited: bool,
+        /// The user confirmed cloning into a folder a cloud storage service syncs.
+        cloud_ok: bool,
     },
     Cloning {
         url: String,
-        rx: Receiver<Result<PathBuf, String>>,
+        rx: Receiver<Result<(PathBuf, Vec<String>), String>>,
     },
+    /// Things to know about a clone that worked.
+    CloneWarnings(String),
     Init {
         path: String,
     },
@@ -246,9 +250,9 @@ impl G4vApp {
             .first()
             .and_then(|p| p.parent())
             .map(|p| p.display().to_string())
-            .or_else(|| dirs::document_dir().map(|d| d.display().to_string()))
+            .or_else(|| crate::git::clone_safety::default_clone_parent().map(|d| d.display().to_string()))
             .unwrap_or_default();
-        self.dialog = Some(GlobalDialog::Clone { url: String::new(), parent, name: String::new(), name_edited: false });
+        self.dialog = Some(GlobalDialog::Clone { url: String::new(), parent, name: String::new(), name_edited: false, cloud_ok: false });
     }
 
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
@@ -344,7 +348,7 @@ impl G4vApp {
         let resp = egui::Modal::new(egui::Id::unique("g4v_global_dialog")).show(ctx, |ui| {
             ui.set_width(540.0);
             match &mut dlg {
-                GlobalDialog::Clone { url, parent, name, name_edited } => {
+                GlobalDialog::Clone { url, parent, name, name_edited, cloud_ok } => {
                     ui.heading("⬇ Clone a repository");
                     ui.label("Repository URL");
                     if ui
@@ -378,12 +382,28 @@ impl G4vApp {
                     let exists = !name.trim().is_empty()
                         && dest.exists()
                         && std::fs::read_dir(&dest).map(|mut d| d.next().is_some()).unwrap_or(true);
-                    if exists {
+                    let bad_name = crate::git::clone_safety::folder_name_problem(name);
+                    let cloud = if parent.trim().is_empty() { None } else { crate::git::clone_safety::cloud_sync_service(&dest) };
+                    if let Some(problem) = bad_name {
+                        ui.colored_label(RED, problem);
+                    } else if exists {
                         ui.colored_label(RED, "That folder already exists and isn't empty.");
                     } else if !name.trim().is_empty() {
                         ui.label(theme::small(format!("Will be created at {}", dest.display())));
                     }
-                    let valid = !url.trim().is_empty() && !parent.trim().is_empty() && !name.trim().is_empty() && !exists;
+                    if let Some(service) = cloud {
+                        ui.colored_label(
+                            RED,
+                            format!("{} This folder is synced by {service}. Sync tools move, hold back and duplicate files while Git works, which can damage the project. Choose a folder that isn't synced.", icon::WARN),
+                        );
+                        ui.checkbox(cloud_ok, "I understand; clone here anyway");
+                    }
+                    let valid = !url.trim().is_empty()
+                        && !parent.trim().is_empty()
+                        && !name.trim().is_empty()
+                        && !exists
+                        && bad_name.is_none()
+                        && (cloud.is_none() || *cloud_ok);
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -393,7 +413,7 @@ impl G4vApp {
                                 let log = self.log.clone();
                                 let ctx2 = ui.ctx().clone();
                                 std::thread::spawn(move || {
-                                    let res = crate::git::ops::clone(&u, &dest, &log).map(|_| dest.clone()).map_err(|e| e.to_string());
+                                    let res = crate::git::ops::clone(&u, &dest, &log).map(|w| (dest.clone(), w)).map_err(|e| e.to_string());
                                     let _ = tx.send(res);
                                     ctx2.request_repaint();
                                 });
@@ -413,10 +433,16 @@ impl G4vApp {
                     });
                     ui.label(theme::small("If your server asks you to sign in, a login window will appear."));
                     match rx.try_recv() {
-                        Ok(Ok(p)) => {
+                        Ok(Ok((p, warnings))) => {
                             open_after = Some(p);
                             after_clone = true;
-                            keep = false;
+                            if warnings.is_empty() {
+                                keep = false;
+                            } else {
+                                next = Some(GlobalDialog::CloneWarnings(warnings.join("
+
+")));
+                            }
                         }
                         Ok(Err(e)) => next = Some(GlobalDialog::Error(format!("Clone failed:\n{e}"))),
                         Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
@@ -618,6 +644,20 @@ impl G4vApp {
                     if ui.button("Close").clicked() {
                         keep = false;
                     }
+                }
+                GlobalDialog::CloneWarnings(text) => {
+                    ui.heading(RichText::new(format!("{} Cloned, with things to check", icon::WARN)).color(RED));
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        ui.label(text.as_str());
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy").clicked() {
+                            ui.ctx().copy_text(text.clone());
+                        }
+                        if ui.button("Close").clicked() {
+                            keep = false;
+                        }
+                    });
                 }
                 GlobalDialog::Error(e) => {
                     ui.heading(RichText::new(format!("{} Something went wrong", icon::WARN)).color(RED));
