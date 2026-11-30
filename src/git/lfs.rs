@@ -78,16 +78,20 @@ pub fn parse_check_attr(bytes: &[u8]) -> HashMap<String, String> {
     out
 }
 
-/// How many lock requests run at the same time. `git lfs lock` takes one file per call and each call is a round trip
-/// to the server, so checking out a folder of a few hundred files one by one would take minutes.
+/// How many lock requests run at the same time. Each lock or unlock is a round trip to the server, so checking out a
+/// folder of a few hundred files one by one would take minutes.
 const LOCK_PARALLELISM: usize = 8;
 
-/// Runs `op` for every path on a few threads. Returns (succeeded, failures), both in the order of `paths`.
-fn for_each_path(paths: &[String], op: impl Fn(&str) -> GitResult<()> + Sync) -> (Vec<String>, Vec<(String, String)>) {
+/// Runs `op` for every path on `threads` threads. Returns (succeeded, failures), both in the order of `paths`.
+fn for_each_path<E: ToString>(
+    paths: &[String],
+    threads: usize,
+    op: impl Fn(&str) -> Result<(), E> + Sync,
+) -> (Vec<String>, Vec<(String, String)>) {
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Result<(), String>>>> = Mutex::new(vec![None; paths.len()]);
     std::thread::scope(|scope| {
-        for _ in 0..LOCK_PARALLELISM.min(paths.len()) {
+        for _ in 0..threads.max(1).min(paths.len()) {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 let Some(p) = paths.get(i) else { break };
@@ -109,6 +113,21 @@ fn for_each_path(paths: &[String], op: impl Fn(&str) -> GitResult<()> + Sync) ->
         }
     }
     (ok, failed)
+}
+
+/// Makes a working-tree file writable for its owner, or read-only. Missing files are left alone.
+fn set_writable(path: &std::path::Path, writable: bool) {
+    let Ok(meta) = std::fs::metadata(path) else { return };
+    let mut perms = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = perms.mode();
+        perms.set_mode(if writable { mode | 0o200 } else { mode & !0o222 });
+    }
+    #[cfg(not(unix))]
+    perms.set_readonly(!writable);
+    let _ = std::fs::set_permissions(path, perms);
 }
 
 impl Repo {
@@ -154,19 +173,130 @@ impl Repo {
     }
 
     /// Locks files. Returns (locked, failures).
+    ///
+    /// Goes through the LFS locking API in parallel when it can (see [`lfs_api`] for why parallel `git lfs lock`
+    /// processes are unsafe), otherwise through `git lfs lock` one file at a time.
     pub fn lfs_lock(&self, paths: &[String]) -> (Vec<String>, Vec<(String, String)>) {
-        for_each_path(paths, |p| self.git().args(["lfs", "lock", "--json", "--"]).arg(p).run().map(|_| ()))
+        if paths.is_empty() {
+            return (vec![], vec![]);
+        }
+        if let Some(api) = self.lfs_api() {
+            let started = std::time::Instant::now();
+            match api.verify_locks() {
+                Ok((ours, theirs)) => {
+                    let (ok, failed) = for_each_path(paths, LOCK_PARALLELISM, |p| {
+                        if ours.iter().any(|l| l.path == p) {
+                            return Ok(());
+                        }
+                        if let Some(l) = theirs.iter().find(|l| l.path == p) {
+                            return Err(format!("Already locked by {}", l.owner_name()));
+                        }
+                        api.lock(p).map(|_| ())
+                    });
+                    for p in &ok {
+                        set_writable(&self.abs(p), true);
+                    }
+                    self.after_api_batch("lock", paths.len(), &failed, started);
+                    return (ok, failed);
+                }
+                Err(e) => self.log_api_fallback("lock", &e),
+            }
+        }
+        for_each_path(paths, 1, |p| self.git().args(["lfs", "lock", "--json", "--"]).arg(p).run().map(|_| ()))
     }
 
     /// Unlocks files. `force` breaks someone else's lock (admin).
+    ///
+    /// Like [`Repo::lfs_lock`], this prefers the LFS locking API. Unlike `git lfs unlock`, it releases a lock even
+    /// when the file still has local changes: g4v already warns about that before releasing.
     pub fn lfs_unlock(&self, paths: &[String], force: bool) -> (Vec<String>, Vec<(String, String)>) {
-        for_each_path(paths, |p| {
+        if paths.is_empty() {
+            return (vec![], vec![]);
+        }
+        if let Some(api) = self.lfs_api() {
+            let started = std::time::Instant::now();
+            match api.verify_locks() {
+                Ok((ours, theirs)) => {
+                    let (ok, failed) = for_each_path(paths, LOCK_PARALLELISM, |p| {
+                        if let Some(l) = ours.iter().find(|l| l.path == p) {
+                            return api.unlock(&l.id, force);
+                        }
+                        match theirs.iter().find(|l| l.path == p) {
+                            Some(l) if force => api.unlock(&l.id, true),
+                            Some(l) => Err(format!("Locked by {}, not you", l.owner_name())),
+                            // Nobody holds it any more: the file is already released.
+                            None => Ok(()),
+                        }
+                    });
+                    self.make_released_read_only(&ok);
+                    self.after_api_batch("unlock", paths.len(), &failed, started);
+                    return (ok, failed);
+                }
+                Err(e) => self.log_api_fallback("unlock", &e),
+            }
+        }
+        for_each_path(paths, 1, |p| {
             let mut cmd = self.git().args(["lfs", "unlock", "--json"]);
             if force {
                 cmd = cmd.arg("--force");
             }
             cmd.arg("--").arg(p).run().map(|_| ())
         })
+    }
+
+    /// A client for the LFS locking API, set up the way git-lfs would talk to the server. `None` when the endpoint is
+    /// not plain HTTP(S) (SSH) or no credentials are available; callers then use the git-lfs CLI.
+    fn lfs_api(&self) -> Option<super::lfs_api::LfsApi> {
+        let env = self.git().args(["lfs", "env"]).quiet().run().ok()?;
+        let endpoint = super::lfs_api::parse_endpoint(&env.text())?;
+        let auth = if endpoint.basic_auth {
+            let out = self.git().args(["credential", "fill"]).stdin(format!("url={}\n\n", endpoint.url).into_bytes()).quiet().run().ok()?;
+            let text = out.text();
+            let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
+            Some(super::lfs_api::basic_auth_header(&field("username=").unwrap_or_default(), &field("password=")?))
+        } else {
+            None
+        };
+        let git_ref = self.git().args(["symbolic-ref", "--quiet", "HEAD"]).quiet().run().ok().map(|o| o.text().trim().to_string());
+        Some(super::lfs_api::LfsApi::new(&endpoint.url, auth, git_ref.filter(|r| !r.is_empty())))
+    }
+
+    /// git-lfs makes lockable files read-only while you don't hold their lock; do the same for released files.
+    fn make_released_read_only(&self, paths: &[String]) {
+        if paths.is_empty() || self.config_get("lfs.setlockablereadonly").is_some_and(|v| v.eq_ignore_ascii_case("false")) {
+            return;
+        }
+        if let Ok(lockable) = self.lockable_paths(paths) {
+            for p in paths.iter().filter(|p| lockable.contains(*p)) {
+                set_writable(&self.abs(p), false);
+            }
+        }
+    }
+
+    /// Logs an API batch for the Log tab, then refreshes git-lfs's lock cache (one process, so no write race). The
+    /// cache decides which files git-lfs leaves writable after a checkout or pull.
+    fn after_api_batch(&self, verb: &str, total: usize, failed: &[(String, String)], started: std::time::Instant) {
+        let output = failed.iter().take(20).map(|(p, e)| format!("{p}: {e}")).collect::<Vec<_>>().join("\n");
+        self.log.push(super::CmdLogEntry {
+            time: chrono::Local::now(),
+            repo: self.name(),
+            command: format!("LFS locking API: {verb} {total} file(s), {} failed", failed.len()),
+            ok: failed.is_empty(),
+            millis: started.elapsed().as_millis(),
+            output,
+        });
+        let _ = self.git().args(["lfs", "locks", "--verify", "--json"]).quiet().run();
+    }
+
+    fn log_api_fallback(&self, verb: &str, error: &str) {
+        self.log.push(super::CmdLogEntry {
+            time: chrono::Local::now(),
+            repo: self.name(),
+            command: format!("LFS locking API: {verb} (falling back to git lfs {verb}, one file at a time)"),
+            ok: false,
+            millis: 0,
+            output: error.to_string(),
+        });
     }
 
     fn check_attr(&self, attr: &str, paths: &[String]) -> GitResult<HashMap<String, String>> {
@@ -215,7 +345,7 @@ mod tests {
     #[test]
     fn batches_keep_order_and_report_each_failure() {
         let paths: Vec<String> = (0..100).map(|i| format!("f{i}.psd")).collect();
-        let (ok, failed) = for_each_path(&paths, |p| {
+        let (ok, failed) = for_each_path(&paths, LOCK_PARALLELISM, |p| {
             if p.ends_with("7.psd") {
                 Err(GitError { command: "lock".into(), code: Some(1), stderr: format!("{p} is locked"), stdout: String::new() })
             } else {
@@ -226,7 +356,7 @@ mod tests {
         assert_eq!(failed.len(), 10);
         assert_eq!(ok[0], "f0.psd");
         assert_eq!(failed[0], ("f7.psd".to_string(), "f7.psd is locked".to_string()));
-        assert_eq!(for_each_path(&[], |_| Ok(())), (vec![], vec![]));
+        assert_eq!(for_each_path::<String>(&[], 8, |_| Ok(())), (vec![], vec![]));
     }
 
     #[test]
