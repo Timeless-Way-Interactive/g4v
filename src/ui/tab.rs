@@ -9,6 +9,7 @@ use crate::git::lfs::Lock;
 use crate::git::ops::{PullMode, PushOutcome, Side, SyncOutcome};
 use crate::git::shelf::{Shelf, BACKUP_TAG};
 use crate::git::status::{ChangeKind, FileStatus, RepoOp, StatusSnapshot};
+use crate::git::switch::{ModuleShelf, SwitchOptions, SwitchPlan, SwitchTo};
 use crate::git::{GitError, Repo};
 use crate::settings::Settings;
 use crate::worker::Worker;
@@ -134,6 +135,10 @@ pub enum Msg {
     Shelves(Result<Vec<Shelf>, String>),
     ShelfFiles(String, Result<Vec<ChangedFile>, String>),
     Refs(Result<RefsData, String>),
+    /// What switching to the target would do, checked before asking the user anything.
+    SwitchPlan(SwitchTarget, Result<SwitchPlan, String>),
+    /// WIP shelves inside submodules for the branch that was current when they were listed.
+    ModuleWip(String, Vec<ModuleShelf>),
     Done {
         title: String,
         result: Result<OpOk, String>,
@@ -170,6 +175,15 @@ pub enum DiffTarget {
 pub enum SwitchTarget {
     Local(String),
     Remote(String),
+}
+
+impl SwitchTarget {
+    pub fn to(&self) -> SwitchTo {
+        match self {
+            SwitchTarget::Local(b) => SwitchTo::Branch(b.clone()),
+            SwitchTarget::Remote(b) => SwitchTo::Track(b.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -209,7 +223,7 @@ pub enum Action {
     ContinueOp,
     AbortOp,
     Switch(SwitchTarget),
-    SwitchNow(SwitchTarget, bool),
+    SwitchNow(SwitchTarget, SwitchOptions),
     NewBranch(Option<String>),
     DeleteBranch(String, bool),
     DeleteRemoteBranch(String),
@@ -260,7 +274,7 @@ pub enum Action {
         shelf: Shelf,
         paths: Vec<String>,
     },
-    RestoreWip(Shelf),
+    RestoreWip(Option<Shelf>, Vec<ModuleShelf>),
     DoRevert(Vec<String>),
     DoDeleteShelf(Shelf),
     DoDeleteBranch(String, bool),
@@ -305,7 +319,7 @@ pub enum Dialog {
     Revert(Vec<(String, bool)>),
     Changelist { id: Option<u32>, description: String, move_files: Vec<String> },
     NewBranch { name: String, start: Option<String>, switch: bool },
-    SwitchDirty(SwitchTarget),
+    SwitchDirty(SwitchTarget, SwitchPlan),
     SyncBlocked(Vec<String>),
     TrustBinaries(crate::binaries::LoadedConfig),
     Confirm { title: String, body: String, action: Action },
@@ -414,6 +428,8 @@ pub struct RepoTab {
     pub commit_detail: Option<Rc<CommitDetail>>,
 
     pub shelves: Vec<Shelf>,
+    /// Work shelved inside submodules when the project last left the current branch: (branch, shelves).
+    pub module_wip: (String, Vec<ModuleShelf>),
     pub selected_shelf: Option<String>,
     pub shelf_files: HashMap<String, Rc<Vec<ChangedFile>>>,
     pub show_backups: bool,
@@ -509,6 +525,7 @@ impl RepoTab {
             selected_commit: None,
             commit_detail: None,
             shelves: Vec::new(),
+            module_wip: Default::default(),
             selected_shelf: None,
             shelf_files: HashMap::new(),
             show_backups: false,
@@ -764,6 +781,13 @@ impl RepoTab {
 
     pub fn request_shelves(&mut self) {
         self.local.refresh("Reading shelves", |r| Msg::Shelves(r.list_shelves().map_err(es)));
+        if self.repo.abs(".gitmodules").exists() {
+            self.local.refresh("Reading submodule shelves", |r| {
+                let branch = r.run(&["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default();
+                let found = if branch.is_empty() { Vec::new() } else { r.module_wip_shelves(&branch).unwrap_or_default() };
+                Msg::ModuleWip(branch, found)
+            });
+        }
     }
 
     pub fn request_history(&mut self) {
@@ -991,6 +1015,12 @@ impl RepoTab {
                 Ok(f) => {
                     self.shelf_files.insert(id, Rc::new(f));
                 }
+                Err(e) => self.error(e),
+            },
+            Msg::ModuleWip(branch, found) => self.module_wip = (branch, found),
+            Msg::SwitchPlan(target, res) => match res {
+                Ok(plan) if plan.needs_choice() => self.dialog = Some(Dialog::SwitchDirty(target, plan)),
+                Ok(_) => self.handle(Action::SwitchNow(target, SwitchOptions::default()), settings),
                 Err(e) => self.error(e),
             },
             Msg::Refs(res) => match res {
@@ -1484,38 +1514,30 @@ impl RepoTab {
                 });
             }
             Action::Switch(target) => {
-                let dirty = self.files().iter().any(|f| !f.submodule);
-                if dirty {
-                    self.dialog = Some(Dialog::SwitchDirty(target));
-                } else {
-                    self.handle(Action::SwitchNow(target, false), settings);
-                }
+                // Look at the project *and* every submodule the switch would move before asking anything.
+                self.local.submit("Checking your work", move |r| {
+                    let plan = r.plan_switch(&target.to()).map_err(es);
+                    Msg::SwitchPlan(target, plan)
+                });
             }
-            Action::SwitchNow(target, shelve_first) => {
+            Action::SwitchNow(target, opts) => {
                 self.local.submit("Switching branch", move |r| {
-                    let res = (|| {
-                        let status = r.status().map_err(es)?;
-                        let from = status.branch.head.unwrap_or_else(|| "detached".into());
-                        let files: Vec<_> = status.files.into_iter().filter(|f| !f.submodule).collect();
-                        if shelve_first && !files.is_empty() {
-                            let mut paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-                            paths.extend(files.iter().filter_map(|f| f.orig_path.clone()));
-                            r.create_shelf(&paths, &wip_description(&from)).map_err(es)?;
-                            r.revert_files(&files).map_err(es)?;
+                    let res = r.switch_safely(&target.to(), opts).map_err(es).map(|o| {
+                        let mut msg = format!("Switched to {}.", o.branch);
+                        if !o.shelved.is_empty() {
+                            let places: Vec<&str> =
+                                o.shelved.iter().map(|p| if p.is_empty() { "this project" } else { p.as_str() }).collect();
+                            msg.push_str(&format!(
+                                " Your changes ({}) were shelved and will be offered back when you return to {}.",
+                                places.join(", "),
+                                o.from
+                            ));
                         }
-                        match &target {
-                            SwitchTarget::Local(b) => r.switch_branch(b).map_err(es)?,
-                            SwitchTarget::Remote(b) => r.checkout_remote_branch(b).map_err(es)?,
+                        if !o.left_alone.is_empty() {
+                            msg.push_str(&format!(" {} kept its unpublished commits and was not moved.", o.left_alone.join(", ")));
                         }
-                        let name = match &target {
-                            SwitchTarget::Local(b) | SwitchTarget::Remote(b) => b.clone(),
-                        };
-                        Ok(OpOk::Message(if shelve_first {
-                            format!("Switched to {name}. Your changes were shelved and will be offered back when you return to {from}.")
-                        } else {
-                            format!("Switched to {name}.")
-                        }))
-                    })();
+                        OpOk::Message(msg)
+                    });
                     Msg::Done { title: "Switch branch".into(), result: res, net: false }
                 });
             }
@@ -1875,16 +1897,28 @@ impl RepoTab {
                     Msg::Done { title: "Shelve".into(), result: res, net: false }
                 });
             }
-            Action::RestoreWip(shelf) => {
-                // Bring back work shelved when leaving this branch, then drop the shelf.
+            Action::RestoreWip(shelf, modules) => {
+                // Bring back work shelved when leaving this branch (here and inside submodules), then drop the shelves.
                 self.local.submit("Restoring your work", move |r| {
                     let res = (|| {
-                        // The shelf replaces whole files, so anything edited since coming back is backed up first.
-                        let shelved: Vec<String> = r.shelf_files(&shelf).map_err(es)?.into_iter().map(|f| f.path).collect();
-                        let backup = backup_local_edits(r, &shelved, "before restoring shelved work")?;
-                        let written = r.unshelve(&shelf, None).map_err(es)?;
-                        r.delete_shelf(&shelf).map_err(es)?;
-                        Ok(OpOk::Unshelved { paths: written, description: shelf.display_name(), backup, new_changelist: false })
+                        let mut written = Vec::new();
+                        let mut backups = Vec::new();
+                        let mut description = String::new();
+                        let mut sets: Vec<(String, Repo, Shelf)> = shelf.iter().map(|s| (String::new(), r.clone(), s.clone())).collect();
+                        for m in &modules {
+                            sets.push((m.path.clone(), r.child(&m.path).map_err(es)?, m.shelf.clone()));
+                        }
+                        for (path, repo, shelf) in sets {
+                            // The shelf replaces whole files, so anything edited since coming back is backed up first.
+                            let shelved: Vec<String> = repo.shelf_files(&shelf).map_err(es)?.into_iter().map(|f| f.path).collect();
+                            backups.extend(backup_local_edits(&repo, &shelved, "before restoring shelved work")?);
+                            let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
+                            written.extend(repo.unshelve(&shelf, None).map_err(es)?.into_iter().map(|p| format!("{prefix}{p}")));
+                            repo.delete_shelf(&shelf).map_err(es)?;
+                            description = shelf.display_name();
+                        }
+                        let backup = (!backups.is_empty()).then(|| backups.join(", "));
+                        Ok(OpOk::Unshelved { paths: written, description, backup, new_changelist: false })
                     })();
                     Msg::Done { title: "Restore".into(), result: res, net: false }
                 });
@@ -1979,6 +2013,15 @@ impl RepoTab {
         }));
     }
 
+    /// WIP shelves inside submodules for the current branch (only once listed for this very branch).
+    pub fn module_wip_for_current(&self) -> Vec<ModuleShelf> {
+        let current = self.status.as_ref().and_then(|s| s.branch.head.clone());
+        match current {
+            Some(b) if b == self.module_wip.0 => self.module_wip.1.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Shelves left behind when switching away from `branch`.
     pub fn wip_shelf_for_current(&self) -> Option<&Shelf> {
         let b = self.status.as_ref()?.branch.head.clone()?;
@@ -1987,9 +2030,7 @@ impl RepoTab {
     }
 }
 
-pub fn wip_description(branch: &str) -> String {
-    format!("Work in progress on branch '{branch}'")
-}
+pub use crate::git::shelf::wip_description;
 
 pub fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or_default().trim().to_string()

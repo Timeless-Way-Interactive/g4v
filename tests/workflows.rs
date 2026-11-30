@@ -818,7 +818,7 @@ mod tab_flows {
         // Since then the artist kept working on the same file.
         write(&w.a, "a.txt", "newer edits that must not be lost\n");
         let (mut tab, ctx) = open(&w.a);
-        tab.handle(Action::RestoreWip(shelf), &settings());
+        tab.handle(Action::RestoreWip(Some(shelf), Vec::new()), &settings());
         settle(&mut tab, &ctx);
         assert!(errors(&tab).is_empty(), "{:?}", errors(&tab));
         assert_eq!(read(&w.a, "a.txt"), "work in progress\n");

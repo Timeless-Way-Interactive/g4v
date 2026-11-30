@@ -399,38 +399,70 @@ impl RepoTab {
                     return Outcome::Close;
                 }
             }
-            Dialog::SwitchDirty(target) => {
+            Dialog::SwitchDirty(target, plan) => {
                 let name = match target {
                     SwitchTarget::Local(b) => b.clone(),
                     SwitchTarget::Remote(b) => b.split_once('/').map(|(_, n)| n.to_string()).unwrap_or_else(|| b.clone()),
                 };
                 ui.heading(format!("{} Switch to {name}", icon::BRANCH));
-                let n = self.files().iter().filter(|f| !f.submodule).count();
-                ui.label(format!("You have {n} file(s) with uncommitted changes. What should happen to them?"));
+                let leave = !plan.unpublished.is_empty();
+                if plan.has_edits() {
+                    let mut where_: Vec<String> = Vec::new();
+                    if plan.local_files > 0 {
+                        where_.push(format!("{} in this project", plan.local_files));
+                    }
+                    for m in &plan.dirty_modules {
+                        where_.push(format!("{} in {}", m.files.len(), m.path));
+                    }
+                    ui.label(format!("You have uncommitted changes ({}). What should happen to them?", where_.join(", ")));
+                }
+                if leave {
+                    ui.add_space(4.0);
+                    let one = plan.unpublished.len() == 1;
+                    ui.label(format!(
+                        "{} {} {} submitted work that isn't on the server yet. g4v will leave {} exactly as {} (not switched) so nothing is stranded. Push it from {} tab when you're ready.",
+                        icon::WARN,
+                        plan.unpublished.join(", "),
+                        if one { "has" } else { "have" },
+                        if one { "it" } else { "them" },
+                        if one { "it is" } else { "they are" },
+                        if one { "its" } else { "each one's" },
+                    ));
+                }
                 ui.add_space(6.0);
                 let mut chosen = None;
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Shelve them here (recommended)").strong())
-                            .min_size(egui::vec2(ui.available_width(), 32.0)),
-                    )
-                    .on_hover_text("Your changes stay with the current branch and are offered back when you return")
+                if plan.has_edits() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Shelve them here (recommended)").strong())
+                                .min_size(egui::vec2(ui.available_width(), 32.0)),
+                        )
+                        .on_hover_text("Your changes stay with the current branch and are offered back when you return")
+                        .clicked()
+                    {
+                        chosen = Some(true);
+                    }
+                    ui.label(theme::small(
+                        "   Changes stay with the current branch (including changes inside submodules); g4v offers to restore them when you come back.",
+                    ));
+                    if ui.add(egui::Button::new("Bring them with me").min_size(egui::vec2(ui.available_width(), 32.0))).clicked() {
+                        chosen = Some(false);
+                    }
+                    ui.label(theme::small(
+                        "   Changes move to the new branch. If they clash with files there, g4v puts everything back — nothing is lost.",
+                    ));
+                } else if ui
+                    .add(egui::Button::new(RichText::new("Switch").strong()).min_size(egui::vec2(ui.available_width(), 32.0)))
                     .clicked()
                 {
-                    chosen = Some(true);
-                }
-                ui.label(theme::small("   Changes stay with the current branch; g4v offers to restore them when you come back."));
-                if ui.add(egui::Button::new("Bring them with me").min_size(egui::vec2(ui.available_width(), 32.0))).clicked() {
                     chosen = Some(false);
                 }
-                ui.label(theme::small(
-                    "   Changes move to the new branch. Git refuses if they would clash with files there — nothing is lost.",
-                ));
                 ui.add_space(6.0);
                 ui.separator();
                 let cancel = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.button("Cancel").clicked()).inner;
                 if let Some(shelve) = chosen {
-                    actions.push(Action::SwitchNow(target.clone(), shelve));
+                    let opts = crate::git::switch::SwitchOptions { shelve, leave_unpublished: leave };
+                    actions.push(Action::SwitchNow(target.clone(), opts));
                     return Outcome::Close;
                 }
                 if cancel {

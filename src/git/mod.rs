@@ -23,6 +23,7 @@ pub mod ops;
 pub mod shelf;
 pub mod status;
 pub mod submodules;
+pub mod switch;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -547,6 +548,12 @@ impl<'a> GitCmd<'a> {
         let mut cmd = Command::new(git_exe());
         cmd.current_dir(&self.repo.root)
             .args(["-c", "core.quotepath=false", "-c", "color.ui=false", "-c", "advice.detachedHead=false"])
+            // g4v moves submodules itself, after checking each one for work it could lose. Projects often set
+            // `submodule.recurse=true`, which makes switch/checkout/restore/reset descend on their own: that skips
+            // those checks, aborts a branch switch whenever a submodule's index is merely stat-stale (Git LFS
+            // read-only lockable files), and lets `restore` overwrite uncommitted work inside a submodule.
+            // Explicit `--recurse-submodules` flags and fetch/push.recurseSubmodules are unaffected.
+            .args(["-c", "submodule.recurse=false"])
             .args(LONG_PATHS)
             .args(&self.args)
             .stdout(Stdio::piped())

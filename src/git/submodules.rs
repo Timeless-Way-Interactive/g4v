@@ -149,7 +149,7 @@ impl Repo {
         Ok(plan)
     }
 
-    fn submodule_owner(&self, path: &str) -> GitResult<String> {
+    pub(crate) fn submodule_owner(&self, path: &str) -> GitResult<String> {
         let listing = self.run(&["config", "-z", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"])?;
         parse_paths(&listing)
             .into_iter()

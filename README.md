@@ -50,6 +50,11 @@ remotes, stashes, cherry-pick and "back out this change" (revert commit).
   the server. If any do, it stops and offers to shelve or revert them, so local work is never overwritten. When there
   are no local commits it fast-forwards; otherwise it rebases or merges (your choice in Settings). Submodules are
   updated too.
+* **Branch switching that can't lose work, even with submodules.** Before switching, g4v checks the project *and*
+  every submodule the switch would move. Uncommitted edits anywhere (say, inside `Game/`) can be shelved with the
+  branch you're leaving and are offered back, all together, when you return. A submodule holding commits that aren't on
+  the server yet is never moved out from under them. If any step fails (a file clash, a missing commit, a network
+  error), g4v puts the branch, the submodules and any shelved work back exactly as they were.
 * **Resolve binary assets** in Pending. Choose *Keep my version* or *Use incoming version* for each file, then
   press *Continue*. If a side deleted the asset, its button names the deletion and asks for confirmation.
   The on-disk version is saved under *Shelves › Show automatic backups*. Text merge tools are under *Manual merge*.
@@ -101,6 +106,10 @@ remotes, stashes, cherry-pick and "back out this change" (revert commit).
 * **One operation at a time.** All work runs on background threads, so the UI never freezes, and operations on a
   repository are queued one after another, so two of them can never collide on Git's index lock. Network checks run
   separately so they never block local work.
+* **g4v moves submodules itself.** Every command runs with `submodule.recurse=false`, even when the project
+  turns it on, and submodules are updated in a separate, checked step. Git's own recursion skips those checks, aborts a
+  switch with *"Entry '…' not uptodate. Cannot merge."* whenever Git LFS has made a lockable file read-only, and lets
+  a revert of a submodule overwrite uncommitted work inside it.
 * **No force push, no hard reset.** Those buttons don't exist. Branch delete is the safe kind unless you explicitly
   choose to discard unmerged work.
 * **Recovery for staged and ignored work.** Replacing staged changes first preserves the index in an automatic

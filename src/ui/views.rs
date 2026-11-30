@@ -410,23 +410,28 @@ impl RepoTab {
                 }
             });
         }
-        if let Some(shelf) = self.wip_shelf_for_current().cloned() {
-            if st.no_files {
-                theme::banner(ui, GREEN, |ui| {
-                    ui.label(format!(
-                        "{} You shelved work when you last left this branch ({}).",
-                        icon::SHELVE,
-                        theme::format_time(shelf.time)
-                    ));
-                    if ui.button(RichText::new("Restore it").strong()).clicked() {
-                        actions.push(Action::RestoreWip(shelf.clone()));
-                    }
+        let shelf = self.wip_shelf_for_current().cloned();
+        let modules = self.module_wip_for_current();
+        if (shelf.is_some() || !modules.is_empty()) && st.no_files {
+            let time = shelf.iter().map(|s| s.time).chain(modules.iter().map(|m| m.shelf.time)).max().unwrap_or(0);
+            theme::banner(ui, GREEN, |ui| {
+                let inside: Vec<&str> = modules.iter().map(|m| m.path.as_str()).collect();
+                ui.label(format!(
+                    "{} You shelved work when you last left this branch ({}){}.",
+                    icon::SHELVE,
+                    theme::format_time(time),
+                    if inside.is_empty() { String::new() } else { format!(", including in {}", inside.join(", ")) }
+                ));
+                if ui.button(RichText::new("Restore it").strong()).clicked() {
+                    actions.push(Action::RestoreWip(shelf.clone(), modules.clone()));
+                }
+                if let Some(shelf) = &shelf {
                     if ui.button("Show shelf").clicked() {
                         actions.push(Action::SelectShelf(shelf.refname.clone()));
                         self.center = CenterTab::Shelves;
                     }
-                });
-            }
+                }
+            });
         }
     }
 

@@ -144,23 +144,15 @@ impl Repo {
         }
     }
 
+    /// Switches to a local branch, carrying uncommitted work along (Git refuses if it would clash) and moving
+    /// submodules only after checking them. Fails without changing anything if a submodule holds unpublished commits.
     pub fn switch_branch(&self, name: &str) -> GitResult<()> {
-        self.git().args(["switch", "--no-guess", "--"]).arg(name).run()?;
-        self.update_submodules_if_any()?;
-        Ok(())
+        self.switch_safely(&super::switch::SwitchTo::Branch(name.to_string()), Default::default()).map(|_| ())
     }
 
     /// Creates a local branch tracking `remote_branch` (e.g. `origin/feature`) and switches to it.
     pub fn checkout_remote_branch(&self, remote_branch: &str) -> GitResult<()> {
-        let local = remote_branch.split_once('/').map(|(_, b)| b).unwrap_or(remote_branch);
-        let exists = self.git().args(["show-ref", "--verify", "--quiet"]).arg(format!("refs/heads/{local}")).quiet().run().is_ok();
-        if exists {
-            self.switch_branch(local)
-        } else {
-            self.git().args(["switch", "--track", "-c"]).arg(local).arg(remote_branch).run()?;
-            self.update_submodules_if_any()?;
-            Ok(())
-        }
+        self.switch_safely(&super::switch::SwitchTo::Track(remote_branch.to_string()), Default::default()).map(|_| ())
     }
 
     pub fn create_branch(&self, name: &str, start: Option<&str>, switch: bool) -> GitResult<()> {

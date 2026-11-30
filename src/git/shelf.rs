@@ -19,6 +19,11 @@ pub const LOCAL_PREFIX: &str = "refs/g4v/shelves/";
 pub const REMOTE_PREFIX: &str = "refs/g4v/remote-shelves/";
 pub const BACKUP_TAG: &str = "[auto-backup] ";
 
+/// Description of the shelf that holds uncommitted work left behind when switching away from `branch`.
+pub fn wip_description(branch: &str) -> String {
+    format!("Work in progress on branch '{branch}'")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shelf {
     pub refname: String,
