@@ -180,8 +180,17 @@ fn lock_path(repo: &Repo) -> PathBuf {
 
 const LOCKED: &str = "g4v is already updating this project (in another window or tab). Wait for that to finish, then try again.";
 
+/// On macOS and Linux the lock belongs to the open file, and a process another thread is starting (git, all the time)
+/// briefly holds a copy of every open file until it execs. If our lock file was open then, the lock outlives our
+/// release by that moment. So where it counts, contention is only believed once it lasts.
+const FORK_PATIENCE: std::time::Duration = std::time::Duration::from_millis(if cfg!(unix) { 500 } else { 0 });
+
 /// Takes the workspace lock, or says another g4v is holding it.
 pub fn lock_workspace(repo: &Repo) -> Result<WorkspaceLock, String> {
+    try_lock_workspace(repo, FORK_PATIENCE)
+}
+
+fn try_lock_workspace(repo: &Repo, patience: std::time::Duration) -> Result<WorkspaceLock, String> {
     std::fs::create_dir_all(repo.meta_dir()).map_err(|e| e.to_string())?;
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -189,15 +198,27 @@ pub fn lock_workspace(repo: &Repo) -> Result<WorkspaceLock, String> {
         .write(true)
         .open(lock_path(repo))
         .map_err(|e| format!("{}: {e}", lock_path(repo).display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(WorkspaceLock { _file: file }),
-        Err(std::fs::TryLockError::WouldBlock) => Err(LOCKED.into()),
-        Err(std::fs::TryLockError::Error(e)) => Err(format!("Could not lock the workspace: {e}")),
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(WorkspaceLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Err(LOCKED.into()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("Could not lock the workspace: {e}")),
+        }
     }
 }
 
-/// Is another process (or another tab) updating this workspace right now?
+/// Is another process (or another tab) updating this workspace right now? Answers at once, for the UI to poll: it
+/// may say yes for the moment a starting process holds a released lock (see [`FORK_PATIENCE`]).
 pub fn locked_by_other(repo: &Repo) -> bool {
+    matches!(try_lock_workspace(repo, std::time::Duration::ZERO), Err(e) if e == LOCKED)
+}
+
+/// [`locked_by_other`], waiting out that moment. For background checks whose answer is acted on.
+fn locked_by_other_patiently(repo: &Repo) -> bool {
     matches!(lock_workspace(repo), Err(e) if e == LOCKED)
 }
 
@@ -762,7 +783,7 @@ fn problem(message: impl Into<String>, fix: LaunchFix) -> Result<(), LaunchProbl
 /// whole, the build the one this version of the project needs, and the setup step done for this version. A
 /// programmer's own build (local source edits, or no g4v install) is theirs: only its presence is checked.
 pub fn launch_check(repo: &Repo, cfg: &BinariesConfig) -> Result<(), LaunchProblem> {
-    if locked_by_other(repo) {
+    if locked_by_other_patiently(repo) {
         return problem(LOCKED, LaunchFix::None);
     }
     check_launch_files(repo, cfg)

@@ -374,7 +374,13 @@ fn put_back(bak: &Path, dst: &Path) -> std::io::Result<()> {
     // rename replaces an existing file on Windows and Unix alike.
     std::fs::rename(&tmp, dst).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-    })
+    })?;
+    // Except when `dst` is already a hard link to the same file (put back once already, then again from the backup
+    // sweep): POSIX rename then does nothing and reports success, leaving the temporary name. It's ours; drop it.
+    if tmp.symlink_metadata().is_ok() {
+        std::fs::remove_file(&tmp)?;
+    }
+    Ok(())
 }
 
 /// Undoes a (possibly partial or crashed) [`swap`] using only what is on disk: the new manifest, the staging
