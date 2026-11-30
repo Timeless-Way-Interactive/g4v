@@ -186,7 +186,7 @@ fn clone_at_a_building_tip_goes_back_to_the_newest_build_and_installs_it() {
     assert!(st.up_to_date);
     assert_eq!((st.waiting, st.building), (1, 1));
     assert_eq!(get_latest(&w, &r, &cfg).unwrap(), BinSyncOutcome::UpToDate { waiting: 1, kept: vec![] });
-    assert!(sync::launch_blocker(&r, &cfg).is_none());
+    assert_eq!(sync::launch_blocker(&r, &cfg), None);
 }
 
 #[test]
@@ -247,7 +247,7 @@ fn an_interrupted_transaction_is_rolled_back_first() {
     assert!(sync::recover(&r, &cfg, &|_| {}).unwrap());
     assert_eq!(head(&r), w.c[1]);
     assert!(sync::pending_txn(&r).is_none());
-    assert!(sync::launch_blocker(&r, &cfg).is_none());
+    assert_eq!(sync::launch_blocker(&r, &cfg), None);
 }
 
 #[test]
@@ -387,7 +387,7 @@ fn post_sync_runs_when_its_paths_change_and_a_failure_blocks_launch() {
     assert!(matches!(out, BinSyncOutcome::Synced { moved: 1, .. }), "{out:?}");
     assert_eq!(read(&r, "bin/app.exe"), "app v2");
     assert!(read(&r, "ran.txt").lines().count() >= 3);
-    assert!(sync::launch_blocker(&r, &cfg).is_none());
+    assert_eq!(sync::launch_blocker(&r, &cfg), None);
 }
 
 #[test]
@@ -600,13 +600,13 @@ fn a_damaged_install_blocks_launch_and_get_latest_repairs_it() {
     let r = w.clone("artist");
     let cfg = config(false);
     get_latest(&w, &r, &cfg).unwrap();
-    assert!(sync::launch_check(&r, &cfg).is_ok());
+    assert_eq!(sync::launch_blocker(&r, &cfg), None);
     std::fs::remove_file(r.abs("bin/lib.dll")).unwrap();
     let p = sync::launch_check(&r, &cfg).unwrap_err();
     assert_eq!(p.fix, sync::LaunchFix::Repair, "{}", p.message);
     get_latest(&w, &r, &cfg).unwrap();
     assert_eq!(read(&r, "bin/lib.dll"), "lib v1");
-    assert!(sync::launch_check(&r, &cfg).is_ok());
+    assert_eq!(sync::launch_blocker(&r, &cfg), None);
 }
 
 /// Launch is refused when the installed build isn't the one the checked-out version needs.
@@ -637,12 +637,12 @@ fn launch_waits_for_setup_and_run_setup_finishes_it() {
     std::fs::remove_file(r.abs("fail.flag")).unwrap();
     // The failed Get Latest rolled back; a successful one leaves setup done.
     get_latest(&w, &r, &cfg).unwrap();
-    assert!(sync::launch_check(&r, &cfg).is_ok());
+    assert_eq!(sync::launch_blocker(&r, &cfg), None);
     // Something deletes the record (or a run failed later): Launch says so and Run setup fixes it.
     std::fs::remove_file(r.meta_dir().join("binaries-setup.json")).unwrap();
     assert_eq!(sync::launch_check(&r, &cfg).unwrap_err().fix, sync::LaunchFix::RunSetup);
     sync::run_setup(&r, &cfg, &|_| {}).unwrap();
-    assert!(sync::launch_check(&r, &cfg).is_ok());
+    assert_eq!(sync::launch_blocker(&r, &cfg), None);
 }
 
 /// Review finding: a second g4v must not recover or install while the first is mid-install.
@@ -757,7 +757,7 @@ fn a_lost_install_record_still_counts_as_a_damaged_install() {
     std::fs::remove_file(r.abs("bin/.binmanifest.json")).unwrap();
     assert_eq!(sync::launch_check(&r, &cfg).unwrap_err().fix, sync::LaunchFix::Repair);
     get_latest(&w, &r, &cfg).unwrap();
-    assert!(sync::launch_check(&r, &cfg).is_ok());
+    assert_eq!(sync::launch_blocker(&r, &cfg), None);
     // The other record lost instead: the same.
     std::fs::remove_file(r.abs("bin/.binkey")).unwrap();
     assert_eq!(sync::launch_check(&r, &cfg).unwrap_err().fix, sync::LaunchFix::Repair);
