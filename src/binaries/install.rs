@@ -32,6 +32,9 @@ pub struct ManifestFile {
     pub path: String,
     pub bytes: u64,
     pub sha256: String,
+    /// Installed with execute permission (programs and libraries on macOS and Linux; ignored on Windows).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executable: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -235,6 +238,14 @@ pub fn prepare(
         }
         if n != f.bytes || !super::hex(&h.finalize()).eq_ignore_ascii_case(&f.sha256) {
             return Err(PrepareError::Failed(format!("{} in the download doesn't match the manifest; try again", f.path)));
+        }
+        drop(out);
+        // The mode comes from the (checksummed) manifest, never from the archive's own entry attributes.
+        #[cfg(unix)]
+        if f.executable {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("{}: {e}", out_path.display()))?;
         }
     }
     Ok(Staged { manifest, manifest_bytes, dir: staging.to_path_buf() })

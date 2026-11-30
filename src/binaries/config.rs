@@ -12,6 +12,10 @@
 //! platforms        = ["windows-x86_64"]
 //! ```
 //!
+//! A machine first looks for `.g4v/binaries.<os>.toml` (`binaries.macos.toml`, `binaries.windows.toml`, …, with
+//! Rust's OS names) and uses `.g4v/binaries.toml` only when there is none. So each platform can have its own builds,
+//! notes ref, install folders and commands, and a g4v that predates per-platform files still reads the shared one.
+//!
 //! Every path is checked here, when the file is loaded, so the rest of the module can rely on them.
 
 use super::paths::{is_safe_rel, is_under};
@@ -19,6 +23,11 @@ use serde::Deserialize;
 use std::path::Path;
 
 pub const CONFIG_PATH: &str = ".g4v/binaries.toml";
+
+/// This machine's own config file, looked for before [`CONFIG_PATH`].
+pub fn platform_config_path() -> String {
+    format!(".g4v/binaries.{}.toml", std::env::consts::OS)
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +57,9 @@ pub struct BinariesConfig {
     /// any. On any other machine g4v doesn't offer the builds at all: Get Latest works as for any repository.
     #[serde(default)]
     pub platforms: Vec<String>,
+    /// The repository-relative file this was read from (not part of the file).
+    #[serde(skip)]
+    pub path: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -68,13 +80,21 @@ pub struct LoadedConfig {
 
 impl BinariesConfig {
     pub fn parse(text: &str) -> Result<BinariesConfig, String> {
-        let c: BinariesConfig = toml::from_str(text).map_err(|e| format!("{CONFIG_PATH} is not valid: {e}"))?;
+        Self::parse_at(text, CONFIG_PATH)
+    }
+
+    /// Parses the text of the config file at `path` (repository-relative; used in messages and to find the same
+    /// file in other commits).
+    pub fn parse_at(text: &str, path: &str) -> Result<BinariesConfig, String> {
+        let mut c: BinariesConfig = toml::from_str(text).map_err(|e| format!("{path} is not valid: {e}"))?;
+        c.path = path.to_string();
         c.validate()?;
         Ok(c)
     }
 
     fn validate(&self) -> Result<(), String> {
-        let bad = |what: &str, v: &str| Err(format!("{CONFIG_PATH}: {what} \"{v}\" is not allowed"));
+        let path = &self.path;
+        let bad = |what: &str, v: &str| Err(format!("{path}: {what} \"{v}\" is not allowed"));
         let r = &self.notes_ref;
         if !r.starts_with("refs/notes/") || !is_safe_rel(r) || r.contains(char::is_whitespace) {
             return bad("notes_ref", r);
@@ -87,7 +107,7 @@ impl BinariesConfig {
             return bad("release_repo", &self.release_repo);
         }
         if self.install_roots.is_empty() {
-            return Err(format!("{CONFIG_PATH}: install_roots must list at least one folder"));
+            return Err(format!("{path}: install_roots must list at least one folder"));
         }
         for p in self.install_roots.iter().chain(&self.source_paths) {
             if !is_safe_rel(p) {
@@ -110,7 +130,7 @@ impl BinariesConfig {
             match ps.run.first() {
                 Some(exe) if is_safe_rel(exe) => {}
                 Some(exe) => return bad("post_sync program", exe),
-                None => return Err(format!("{CONFIG_PATH}: post_sync.run is empty")),
+                None => return Err(format!("{path}: post_sync.run is empty")),
             }
             for p in &ps.when_changed {
                 if !is_safe_rel(p) {
@@ -151,17 +171,20 @@ impl BinariesConfig {
 }
 
 impl LoadedConfig {
-    /// Reads the config from the working tree. `Ok(None)` when the repository doesn't use binaries.
+    /// Reads the config from the working tree: this platform's file if there is one, else the shared one. `Ok(None)`
+    /// when the repository doesn't use binaries.
     pub fn load(root: &Path) -> Result<Option<LoadedConfig>, String> {
-        let path = root.join(CONFIG_PATH);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("Could not read {CONFIG_PATH}: {e}")),
-        };
-        let text = String::from_utf8(super::strip_bom(&bytes).to_vec()).map_err(|_| format!("{CONFIG_PATH} is not UTF-8"))?;
-        let config = BinariesConfig::parse(&text)?;
-        Ok(Some(LoadedConfig { config, hash: super::sha256_hex(&bytes) }))
+        for rel in [platform_config_path(), CONFIG_PATH.to_string()] {
+            let bytes = match std::fs::read(root.join(&rel)) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Could not read {rel}: {e}")),
+            };
+            let text = String::from_utf8(super::strip_bom(&bytes).to_vec()).map_err(|_| format!("{rel} is not UTF-8"))?;
+            let config = BinariesConfig::parse_at(&text, &rel)?;
+            return Ok(Some(LoadedConfig { config, hash: super::sha256_hex(&bytes) }));
+        }
+        Ok(None)
     }
 }
 
@@ -204,6 +227,24 @@ post_sync        = { run = ["Sync.ps1", "-DependenciesOnly"], when_changed = ["U
             assert!(BinariesConfig::parse(&text).is_err(), "accepted: {to}");
         }
         assert!(BinariesConfig::parse(&format!("{GOOD}\nunknown = 1\n")).is_err());
+    }
+
+    #[test]
+    fn a_platform_file_wins_over_the_shared_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".g4v")).unwrap();
+        assert!(LoadedConfig::load(tmp.path()).unwrap().is_none());
+        std::fs::write(tmp.path().join(CONFIG_PATH), GOOD).unwrap();
+        assert_eq!(LoadedConfig::load(tmp.path()).unwrap().unwrap().config.path, CONFIG_PATH);
+        let mine = GOOD.replace("refs/notes/binaries", "refs/notes/binaries-here");
+        std::fs::write(tmp.path().join(platform_config_path()), &mine).unwrap();
+        let c = LoadedConfig::load(tmp.path()).unwrap().unwrap().config;
+        assert_eq!(c.path, platform_config_path());
+        assert_eq!(c.notes_ref, "refs/notes/binaries-here");
+        // A broken platform file is an error, never a silent fall back to another platform's builds.
+        std::fs::write(tmp.path().join(platform_config_path()), "nonsense").unwrap();
+        let e = LoadedConfig::load(tmp.path()).unwrap_err();
+        assert!(e.contains(&platform_config_path()), "{e}");
     }
 
     #[test]

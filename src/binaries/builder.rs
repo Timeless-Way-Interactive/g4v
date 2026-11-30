@@ -107,9 +107,20 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+    // Signal 0 checks for the process without touching it. EPERM: it exists, under another user (the runner's).
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: kill with signal 0 sends nothing; it only reports whether the process exists.
+    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn pid_alive(_pid: u32) -> bool {
+    false
 }
 
 /// "about 42 min left", "about 1 h 05 min left", "less than a minute left".

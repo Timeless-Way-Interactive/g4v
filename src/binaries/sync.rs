@@ -17,7 +17,7 @@
 //! Everything that changes the workspace holds an exclusive lock (`.git/g4v/binaries.lock`) from recovery to
 //! cleanup, so a second g4v window can't roll back an install the first one is still making.
 
-use super::config::{BinariesConfig, CONFIG_PATH};
+use super::config::BinariesConfig;
 use super::install::{self, Manifest, PrepareError, Report, Staged};
 use super::notes::{self, NoteState};
 use super::paths::resolve_inside;
@@ -561,10 +561,11 @@ fn config_for_target(repo: &Repo, cfg: &BinariesConfig, cand: &Candidate) -> Bin
     if cand.movement == Movement::Stay {
         return merged;
     }
-    let spec = format!("{}:{CONFIG_PATH}", cand.commit);
+    // The same file the workspace's config came from (a platform's own file, or the shared one).
+    let spec = format!("{}:{}", cand.commit, cfg.path);
     let Ok(out) = repo.git().args(["show", &spec]).quiet().run() else { return merged };
     let Ok(text) = std::str::from_utf8(super::strip_bom(&out.stdout)) else { return merged };
-    let Ok(target) = BinariesConfig::parse(text) else { return merged };
+    let Ok(target) = BinariesConfig::parse_at(text, &cfg.path) else { return merged };
     for root in target.install_roots {
         if !merged.install_roots.iter().any(|r| r.eq_ignore_ascii_case(&root)) {
             merged.install_roots.push(root);
