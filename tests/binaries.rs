@@ -658,7 +658,7 @@ fn a_second_instance_waits_for_the_workspace_lock() {
     assert!(sync::run_setup(&r, &cfg, &|_| {}).is_err());
     assert!(sync::locked_by_other(&r));
     drop(held);
-    assert!(!sync::locked_by_other(&r));
+    assert!(sync::lock_workspace(&r).is_ok(), "free again once released");
     get_latest(&w, &r, &cfg).unwrap();
 }
 
