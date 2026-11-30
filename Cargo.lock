@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "g4v"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1374,6 +1374,7 @@ dependencies = [
  "egui",
  "egui_extras",
  "image",
+ "libc",
  "rfd",
  "serde",
  "serde_json",

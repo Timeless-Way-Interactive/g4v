@@ -1,6 +1,6 @@
 [package]
 name = "g4v"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2021"
 description = "A friendly, P4V-style visual client for Git with changelists, shelves, LFS locks and out-of-date indicators."
 license = "MIT"
@@ -23,6 +23,9 @@ toml = "0.8"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 ureq = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }

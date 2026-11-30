@@ -109,7 +109,10 @@ impl World {
         for (path, body) in files {
             zw.start_file(*path, zip::write::SimpleFileOptions::default()).unwrap();
             zw.write_all(body.as_bytes()).unwrap();
-            entries.push(serde_json::json!({ "path": path, "bytes": body.len(), "sha256": sha256_hex(body.as_bytes()) }));
+            // Programs are flagged executable, the way the macOS builder flags them.
+            let exe = path.ends_with(".exe");
+            entries
+                .push(serde_json::json!({ "path": path, "bytes": body.len(), "sha256": sha256_hex(body.as_bytes()), "executable": exe }));
         }
         zw.finish().unwrap();
         let manifest = serde_json::to_vec(&serde_json::json!({ "key": key, "files": entries })).unwrap();
@@ -187,6 +190,18 @@ fn clone_at_a_building_tip_goes_back_to_the_newest_build_and_installs_it() {
     assert_eq!((st.waiting, st.building), (1, 1));
     assert_eq!(get_latest(&w, &r, &cfg).unwrap(), BinSyncOutcome::UpToDate { waiting: 1, kept: vec![] });
     assert!(sync::launch_blocker(&r, &cfg).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn files_the_manifest_flags_executable_are_installed_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::standard();
+    let r = w.clone("artist");
+    get_latest(&w, &r, &config(false)).unwrap();
+    let mode = |rel: &str| std::fs::metadata(r.abs(rel)).unwrap().permissions().mode() & 0o111;
+    assert_eq!(mode("bin/app.exe"), 0o111);
+    assert_eq!(mode("bin/lib.dll"), 0, "not flagged, so not made executable");
 }
 
 #[test]
