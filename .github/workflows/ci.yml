@@ -10,8 +10,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - os: windows-latest
+            runner: windows-latest
+          - os: ubuntu-latest
+            runner: ubuntu-latest
+          # Hosted macOS runners often go unacquired for the whole job timeout; the studio Mac
+          # (runner g4v-builder-mac) takes the macOS leg instead.
+          - os: macos-latest
+            runner: [self-hosted, macOS, g4v]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux GUI dependencies
