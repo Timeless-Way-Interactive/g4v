@@ -11,8 +11,11 @@ jobs:
   installers:
     strategy:
       matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - runner: windows-latest
+          # Hosted macOS runners often go unacquired; the studio Mac (g4v-builder-mac) builds the DMG.
+          - runner: [self-hosted, macOS, g4v]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
