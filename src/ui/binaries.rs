@@ -284,10 +284,22 @@ impl RepoTab {
         self.bin.launch_checked = None;
         match outcome {
             BinSyncOutcome::Normal { reason, sync } => {
-                if self.bin.active().is_some() {
-                    self.toast(format!("Got latest without installing a build: {reason}."));
-                }
+                let no_editor = self.bin.active().map(|cfg| {
+                    cfg.launch
+                        .first()
+                        .is_some_and(|l| crate::binaries::paths::resolve_inside(self.repo.root(), l).is_ok_and(|p| !p.is_file()))
+                });
                 self.on_sync(sync);
+                match no_editor {
+                    // Without an editor, a passing toast leaves someone clicking Get Latest forever: say what's wrong.
+                    Some(true) => self.error(format!(
+                        "Got latest, but didn't install the editor, because {reason}.\n\n\
+                         g4v installs ready-made editors only in workspaces that don't build their own. If you didn't \
+                         make these changes, revert them (or ask a programmer to look), then use Get Latest again."
+                    )),
+                    Some(false) => self.toast(format!("Got latest without installing a build: {reason}.")),
+                    None => {}
+                }
             }
             BinSyncOutcome::UpToDate { waiting, kept } => {
                 let mut message = "The latest available editor build is installed.".to_owned();

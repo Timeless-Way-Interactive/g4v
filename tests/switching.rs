@@ -125,6 +125,9 @@ fn make_stat_stale(p: &Project, rel: &str) {
     std::fs::set_permissions(&path, perm).unwrap();
 }
 
+// Unix only: there, making a file read-only moves its ctime, which is what leaves the index stat-stale. On Windows it
+// doesn't, so plain git switches fine and this test's premise doesn't hold.
+#[cfg(unix)]
 #[test]
 fn stat_stale_submodule_index_does_not_block_a_switch() {
     let p = project();

@@ -19,9 +19,15 @@ fn isolate() {
         let dir = std::env::temp_dir().join(format!("g4v-bintest-home-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("gitconfig");
+        // Git LFS set up the way `git lfs install` does it, where git-lfs is installed (tests needing it skip otherwise).
+        let lfs = if lfs_available() {
+            "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n"
+        } else {
+            ""
+        };
         std::fs::write(
             &cfg,
-            "[user]\n\tname = Tester\n\temail = tester@example.com\n[init]\n\tdefaultBranch = main\n[core]\n\tautocrlf = false\n[commit]\n\tgpgsign = false\n[protocol \"file\"]\n\tallow = always\n",
+            format!("[user]\n\tname = Tester\n\temail = tester@example.com\n[init]\n\tdefaultBranch = main\n[core]\n\tautocrlf = false\n[commit]\n\tgpgsign = false\n[protocol \"file\"]\n\tallow = always\n{lfs}"),
         )
         .unwrap();
         // SAFETY: set once, before any test spawns git, and never modified afterwards.
@@ -30,6 +36,10 @@ fn isolate() {
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         }
     });
+}
+
+fn lfs_available() -> bool {
+    Command::new("git").args(["lfs", "version"]).output().is_ok_and(|o| o.status.success())
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -776,6 +786,180 @@ fn a_lost_install_record_still_counts_as_a_damaged_install() {
     // The other record lost instead: the same.
     std::fs::remove_file(r.abs("bin/.binkey")).unwrap();
     assert_eq!(sync::launch_check(&r, &cfg).unwrap_err().fix, sync::LaunchFix::Repair);
+}
+
+fn art(i: usize) -> String {
+    format!("art {i} ").repeat(400)
+}
+
+/// A "Game" submodule laid out like the project's (code, Content and a plugin with its own assets in Git LFS), pinned
+/// in a new superproject commit that has a ready build. Returns the Game server's path.
+fn with_lfs_game(w: &World) -> PathBuf {
+    let server = w.tmp.path().join("game.git");
+    git(w.tmp.path(), &["init", "--bare", "-b", "main", server.to_str().unwrap()]);
+    let seed = w.tmp.path().join("game-seed");
+    git(w.tmp.path(), &["clone", server.to_str().unwrap(), seed.to_str().unwrap()]);
+    let put = |rel: &str, body: &str| {
+        let p = seed.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    put(".gitattributes", "*.uasset filter=lfs diff=lfs merge=lfs -text lockable\n*.dll filter=lfs diff=lfs merge=lfs -text\n");
+    put("Source/Game.cpp", "code\n");
+    for i in 0..8 {
+        put(&format!("Content/a{i}.uasset"), &art(i));
+    }
+    put("Plugins/Fx/Content/fx.uasset", &art(99));
+    put("Plugins/Fx/ThirdParty/fx.dll", "library v1");
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-m", "game"]);
+    git(&seed, &["push", "-u", "origin", "main"]);
+    git(&w.seed, &["submodule", "add", server.to_str().unwrap(), "Game"]);
+    git(&w.seed, &["commit", "-m", "pin Game"]);
+    git(&w.seed, &["push"]);
+    let target = git(&w.seed, &["rev-parse", "HEAD"]);
+    w.note(&target, &w.publish("kg", &[("bin/app.exe", "game editor")]));
+    server
+}
+
+fn game_config() -> BinariesConfig {
+    BinariesConfig::parse(
+        "notes_ref = \"refs/notes/binaries\"\nrelease_repo = \"o/r\"\ninstall_roots = [\"bin\"]\nmarker = \"bin/.binkey\"\n\
+         source_paths = [\"Game/Source\", \"Game/Plugins\"]\nlaunch = [\"bin/app.exe\"]\n",
+    )
+    .unwrap()
+}
+
+/// The incident this guards against: g4v was closed while a first clone downloaded the art, Setup then ran
+/// `git submodule update` (which saw Game at its pin and did nothing), and every asset — the plugin's too — looked
+/// edited. Get Latest took that for someone's own source work and never installed the editor.
+#[test]
+fn a_first_checkout_cut_short_during_the_art_download_is_finished_and_the_editor_installed() {
+    if !lfs_available() {
+        eprintln!("skipped: git-lfs isn't installed");
+        return;
+    }
+    let w = World::standard();
+    let server = with_lfs_game(&w);
+    let r = w.clone("artist");
+
+    // The download stops partway: for now the server can't hand out half the art.
+    let store = server.join("lfs").join("objects");
+    let mut objects: Vec<PathBuf> = Vec::new();
+    let mut dirs = vec![store.clone()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                objects.push(p);
+            }
+        }
+    }
+    objects.sort();
+    let held: Vec<(PathBuf, Vec<u8>)> = objects.iter().step_by(2).map(|p| (p.clone(), std::fs::read(p).unwrap())).collect();
+    for (p, _) in &held {
+        std::fs::remove_file(p).unwrap();
+    }
+    let cut = Command::new("git").current_dir(r.root()).args(["submodule", "update", "--init"]).output().unwrap();
+    assert!(!cut.status.success(), "the first checkout fails partway");
+    for (p, bytes) in &held {
+        std::fs::write(p, bytes).unwrap();
+    }
+    // Setup's own `git submodule update` finds Game at its pin and leaves it as it is.
+    git(r.root(), &["submodule", "update", "--init", "--", "Game"]);
+    let game = r.abs("Game");
+    assert!(!git(&game, &["status", "--porcelain"]).is_empty(), "the cut-short checkout looks like local changes");
+
+    let out = get_latest(&w, &r, &game_config()).unwrap();
+    assert!(matches!(&out, BinSyncOutcome::Synced { installed: Some(k), .. } if k == "kg"), "{out:?}");
+    assert_eq!(read(&r, "bin/app.exe"), "game editor");
+    assert_eq!(git(&game, &["status", "--porcelain"]), "", "every file is as committed");
+    for i in 0..8 {
+        assert_eq!(read(&r, &format!("Game/Content/a{i}.uasset")), art(i), "a{i}'s content arrived");
+    }
+    assert_eq!(read(&r, "Game/Plugins/Fx/Content/fx.uasset"), art(99));
+    assert_eq!(read(&r, "Game/Source/Game.cpp"), "code\n");
+}
+
+#[test]
+fn plugin_art_and_finder_metadata_are_not_source_work_but_code_is() {
+    let w = World::standard();
+    with_lfs_game(&w);
+    let r = w.clone("artist");
+    git(r.root(), &["submodule", "update", "--init"]);
+    let cfg = game_config();
+    std::fs::write(r.abs("Game/Plugins/Fx/Content/fx.uasset"), "the artist's own edit").unwrap();
+    std::fs::write(r.abs("Game/Plugins/.DS_Store"), "finder").unwrap();
+    std::fs::write(r.abs("Game/Source/._Game.cpp"), "finder").unwrap();
+
+    let out = get_latest(&w, &r, &cfg).unwrap();
+    assert!(matches!(&out, BinSyncOutcome::Synced { installed: Some(k), .. } if k == "kg"), "{out:?}");
+    assert_eq!(read(&r, "Game/Plugins/Fx/Content/fx.uasset"), "the artist's own edit", "a real edit is never touched");
+    assert!(git(&r.abs("Game"), &["status", "--porcelain"]).contains("fx.uasset"), "and it still shows as an edit");
+
+    // A library may be one built here: changing it still says "I build my own".
+    std::fs::write(r.abs("Game/Plugins/Fx/ThirdParty/fx.dll"), "built here").unwrap();
+    match get_latest(&w, &r, &cfg).unwrap() {
+        BinSyncOutcome::Normal { reason, .. } => assert!(reason.contains("Game/Plugins/Fx/ThirdParty/fx.dll"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    git(&r.abs("Game"), &["checkout", "--", "Plugins/Fx/ThirdParty/fx.dll"]);
+
+    std::fs::write(r.abs("Game/Source/New.cpp"), "int x;\n").unwrap();
+    match get_latest(&w, &r, &cfg).unwrap() {
+        BinSyncOutcome::Normal { reason, .. } => {
+            assert!(reason.contains("Game/Source") && reason.contains("Game/Source/New.cpp"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn make_writable(p: &Path) {
+    let mut perm = std::fs::metadata(p).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    std::fs::set_permissions(p, perm).unwrap();
+}
+
+/// The quieter traces of an unfinished download: an index that records a placeholder's size for a file whose content
+/// did arrive, and a placeholder where content was recorded. Neither is anyone's edit; a deletion is.
+#[test]
+fn files_that_only_look_changed_are_cleared_and_placeholders_downloaded() {
+    if !lfs_available() {
+        eprintln!("skipped: git-lfs isn't installed");
+        return;
+    }
+    let w = World::standard();
+    with_lfs_game(&w);
+    let r = w.clone("artist");
+    git(r.root(), &["submodule", "update", "--init"]);
+    let game = r.abs("Game");
+
+    // a1: the index has the placeholder's size, the file its full content.
+    let a1 = game.join("Content/a1.uasset");
+    std::fs::remove_file(&a1).unwrap();
+    let skip =
+        Command::new("git").current_dir(&game).env("GIT_LFS_SKIP_SMUDGE", "1").args(["checkout", "--", "Content/a1.uasset"]).output();
+    assert!(skip.unwrap().status.success());
+    make_writable(&a1);
+    std::fs::write(&a1, art(1)).unwrap();
+    // a2: the index has the full size, the file is a placeholder.
+    let a2 = game.join("Content/a2.uasset");
+    let pointer = git(&game, &["cat-file", "-p", ":Content/a2.uasset"]);
+    make_writable(&a2);
+    std::fs::write(&a2, format!("{pointer}\n")).unwrap();
+    // a3: deleted on purpose.
+    std::fs::remove_file(game.join("Content/a3.uasset")).unwrap();
+    let before = git(&game, &["status", "--porcelain"]);
+    assert!(before.contains("a1.uasset") && before.contains("a2.uasset") && before.contains("a3.uasset"), "{before}");
+
+    let out = get_latest(&w, &r, &game_config()).unwrap();
+    assert!(matches!(&out, BinSyncOutcome::Synced { installed: Some(k), .. } if k == "kg"), "{out:?}");
+    assert_eq!(read(&r, "Game/Content/a1.uasset"), art(1));
+    assert_eq!(read(&r, "Game/Content/a2.uasset"), art(2), "the placeholder's content was downloaded");
+    assert_eq!(git(&game, &["status", "--porcelain"]), "D Content/a3.uasset", "only the deletion is still a change");
 }
 
 /// Review finding: a changed setup command at the same engine pin must run again.

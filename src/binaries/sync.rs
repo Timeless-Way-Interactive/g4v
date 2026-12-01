@@ -374,6 +374,8 @@ fn reattach(repo: &Repo, subs: &[SubState]) {
     }
 }
 
+/// Why this is a workspace that builds its own editor, if local edits say so: the first changed file under a
+/// `source_paths` entry that a build could depend on.
 fn source_edit_reason(repo: &Repo, cfg: &BinariesConfig) -> Result<Option<String>, String> {
     for p in &cfg.source_paths {
         let abs = resolve_inside(repo.root(), p)?;
@@ -382,17 +384,108 @@ fn source_edit_reason(repo: &Repo, cfg: &BinariesConfig) -> Result<Option<String
         }
         // Run from inside the path, so git answers for whichever repository (superproject or submodule) holds it.
         let dir = if abs.is_dir() { abs.clone() } else { abs.parent().map(Path::to_path_buf).unwrap_or_default() };
-        let spec = abs.to_string_lossy().into_owned();
-        // A clean plugin at another published commit is handled by the pin update.
-        // Unpublished commits are handled by sync_modules, and edits still count here.
-        let entries =
-            git_in(repo, &dir, &["status", "--porcelain=v2", "-z", "--untracked-files=normal", "--ignore-submodules=none", "--", &spec])?;
-        let changed = entries.split('\0').any(|entry| !entry.is_empty() && !entry.starts_with("1 .M SC.. "));
-        if changed {
-            return Ok(Some(format!("you have local changes under {p}")));
+        let mut found = Vec::new();
+        code_edits(repo, &dir, &abs, 0, &mut found)?;
+        if let Some(first) = found.first() {
+            let more = if found.len() > 1 { format!(" and {} more", found.len() - 1) } else { String::new() };
+            return Ok(Some(format!("you have local changes under {p} ({first}{more})")));
         }
     }
     Ok(None)
+}
+
+/// Files a build could depend on that are changed under `spec`, as paths from the superproject's root. Not counted:
+/// Git LFS content other than libraries and programs (a plugin's .uasset files, its icons and docs: nobody compiles
+/// them, an artist may edit them, and a download that never finished leaves them looking edited) and the folder
+/// metadata operating systems write (Finder's .DS_Store). A library in LFS still counts: it may be one built here,
+/// in a folder a build would otherwise replace. Inside a nested submodule, the same rules apply to its own files.
+fn code_edits(repo: &Repo, dir: &Path, spec: &Path, depth: usize, found: &mut Vec<String>) -> Result<(), String> {
+    const MAX_DEPTH: usize = 8;
+    const ENOUGH: usize = 50;
+    let top = PathBuf::from(git_in(repo, dir, &["rev-parse", "--show-toplevel"])?);
+    let owner = Repo::open(&top, repo.cmd_log().clone()).map_err(|e| e.to_string())?;
+    let spec = spec.to_string_lossy().into_owned();
+    let out = owner
+        .git()
+        .args(["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none", "--", &spec])
+        .quiet()
+        .run()
+        .map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    let mut records = out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty());
+    while let Some(rec) = records.next() {
+        let line = String::from_utf8_lossy(rec).into_owned();
+        let fields: Vec<&str> = line.split(' ').collect();
+        let (sub, path) = match fields.first().copied() {
+            Some("1") if fields.len() >= 9 => (fields[2], line.splitn(9, ' ').nth(8).unwrap_or_default()),
+            Some("2") if fields.len() >= 10 => {
+                records.next(); // the original path of a rename
+                (fields[2], line.splitn(10, ' ').nth(9).unwrap_or_default())
+            }
+            Some("u") if fields.len() >= 11 => (fields[2], line.splitn(11, ' ').nth(10).unwrap_or_default()),
+            Some("?") => ("N...", line.get(2..).unwrap_or_default()),
+            _ => continue,
+        };
+        if sub.starts_with('S') {
+            // A clean nested submodule at another published commit is handled by the pin update, and unpublished
+            // commits by sync_modules. Edits inside it count by the same rules as everywhere else.
+            if (sub.contains('M') || sub.contains('U')) && depth < MAX_DEPTH {
+                let child = owner.abs(path);
+                code_edits(repo, &child, &child, depth + 1, found)?;
+            }
+        } else {
+            files.push(path.to_string());
+        }
+    }
+    let lfs = owner.lfs_tracked_paths(&files).map_err(|e| e.to_string())?;
+    let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
+    let junk = |p: &str| {
+        let n = name(p);
+        n == ".ds_store" || n.starts_with("._") || n == "thumbs.db" || n == "desktop.ini"
+    };
+    let library = |p: &str| {
+        let n = name(p);
+        [".dll", ".lib", ".dylib", ".so", ".a", ".pdb", ".exe"].iter().any(|ext| n.ends_with(ext))
+    };
+    let not_source = |p: &String| junk(p) || (lfs.contains(p) && !library(p));
+    let prefix = top.strip_prefix(repo.root()).ok().map(|p| p.to_string_lossy().replace('\\', "/")).filter(|p| !p.is_empty());
+    for f in files.into_iter().filter(|f| !not_source(f)) {
+        found.push(match &prefix {
+            Some(pre) => format!("{pre}/{f}"),
+            None => f,
+        });
+        if found.len() >= ENOUGH {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Finishes any checkout of the superproject or a submodule everyone gets that was cut short (see
+/// [`crate::git::repair`]): otherwise its apparent edits hold the workspace back and its art never arrives.
+/// `Ok(true)` if anything was finished.
+fn finish_unfinished_checkouts(repo: &Repo, cfg: &BinariesConfig, report: Report) -> Result<bool, String> {
+    let optional = crate::git::submodules::optional(repo.root());
+    let mut repos = vec![repo.clone()];
+    for (flag, _, path) in repo.module_states().map_err(|e| e.to_string())? {
+        if flag == '-' || optional.iter().any(|o| *o == path || path.starts_with(&format!("{o}/"))) {
+            continue;
+        }
+        repos.push(Repo::open(&repo.abs(&path), repo.cmd_log().clone()).map_err(|e| e.to_string())?);
+    }
+    let mut any = false;
+    for r in repos {
+        let found = r.find_unfinished_checkout().map_err(|e| e.to_string())?;
+        if found.is_empty() {
+            continue;
+        }
+        if found.writes_files() {
+            require_editor_closed(cfg)?;
+        }
+        r.finish_checkout(&found, report).map_err(|e| format!("Could not finish the earlier download in {}: {e}", r.name()))?;
+        any = true;
+    }
+    Ok(any)
 }
 
 pub fn require_editor_closed(cfg: &BinariesConfig) -> Result<(), String> {
@@ -592,12 +685,16 @@ pub fn get_latest(
     if let Some(r) = &remote {
         notes::fetch(repo, r, &cfg.notes_ref).map_err(|e| format!("Could not read build information from the server: {e}"))?;
     }
-    let st = repo.status().map_err(|e| e.to_string())?;
+    let mut st = repo.status().map_err(|e| e.to_string())?;
     if st.branch.head.is_none() {
         return Err("You are not on a branch (detached HEAD). Switch to a branch first.".into());
     }
     if st.has_conflicts() || st.op != crate::git::status::RepoOp::None {
         return Err("Finish resolving the current merge/rebase before getting latest.".into());
+    }
+    // Before anything is judged by the files' state: a cut-short first checkout makes them look edited.
+    if finish_unfinished_checkouts(repo, cfg, report)? {
+        st = repo.status().map_err(|e| e.to_string())?;
     }
     let normal = |reason: String| -> Result<BinSyncOutcome, String> {
         let sync = repo.sync(mode, dirty).map_err(|e| e.to_string())?;
