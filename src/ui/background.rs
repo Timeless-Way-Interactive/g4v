@@ -3,13 +3,8 @@
 
 use crate::git::{sidecars, Repo};
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-
-const IDLE: u8 = 0;
-const RUNNING: u8 = 1;
-/// Running, and asked to run again: files changed after it started.
-const AGAIN: u8 = 2;
 
 pub struct Background {
     pub ctx: egui::Context,
@@ -17,7 +12,8 @@ pub struct Background {
     pub errors: Arc<Mutex<Vec<String>>>,
     /// The project is on a drive that needs tidying.
     unsuitable: bool,
-    tidy: Arc<AtomicU8>,
+    /// Requests not yet covered by a finished tidy; one is running while this isn't 0.
+    wanted: Arc<AtomicUsize>,
     tidied: Arc<AtomicBool>,
 }
 
@@ -27,7 +23,7 @@ impl Background {
             ctx: ctx.clone(),
             errors: Arc::default(),
             unsuitable: sidecars::unsuitable_drive(repo.root()).is_some(),
-            tidy: Arc::default(),
+            wanted: Arc::default(),
             tidied: Arc::default(),
         };
         if b.unsuitable {
@@ -44,12 +40,12 @@ impl Background {
         if !self.unsuitable {
             return;
         }
-        let before = self.tidy.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| Some(if s == IDLE { RUNNING } else { AGAIN }));
-        if before != Ok(IDLE) {
+        if self.wanted.fetch_add(1, Ordering::AcqRel) > 0 {
             return; // the running one goes round again
         }
-        let (repo, state, tidied, ctx) = (repo.clone(), self.tidy.clone(), self.tidied.clone(), self.ctx.clone());
+        let (repo, wanted, tidied, ctx) = (repo.clone(), self.wanted.clone(), self.tidied.clone(), self.ctx.clone());
         std::thread::spawn(move || loop {
+            let covered = wanted.load(Ordering::Acquire);
             let mut removed = repo.tidy_git_folders();
             for r in repo.with_submodules() {
                 removed += r.remove_worktree_sidecars().unwrap_or(0);
@@ -58,10 +54,9 @@ impl Background {
                 tidied.store(true, Ordering::Release);
                 ctx.request_repaint();
             }
-            if state.compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            if wanted.compare_exchange(covered, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 return;
             }
-            state.store(RUNNING, Ordering::Release);
         });
     }
 
