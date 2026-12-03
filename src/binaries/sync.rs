@@ -941,10 +941,56 @@ pub fn launch_blocker(repo: &Repo, cfg: &BinariesConfig) -> Option<String> {
     launch_check(repo, cfg).err().map(|p| p.message)
 }
 
-pub fn launch(repo: &Repo, cfg: &BinariesConfig) -> Result<(), String> {
+/// A quit within this time of starting is never someone closing the editor: it didn't come up.
+const DIDNT_START: std::time::Duration = std::time::Duration::from_secs(30);
+/// After this, an editor that fails was running, and reports its own crash.
+const WATCH_FOR: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// An editor g4v just started.
+pub struct Launched {
+    child: std::process::Child,
+    started: std::time::Instant,
+    /// Everything the editor prints.
+    pub log: PathBuf,
+    drive: Option<String>,
+}
+
+impl Launched {
+    /// Waits for the editor to close (call it on a thread of its own). Says what happened if it failed to start, and
+    /// `None` if it ran.
+    pub fn wait(mut self) -> Option<String> {
+        let status = self.child.wait().ok()?;
+        let ran = self.started.elapsed();
+        if ran > WATCH_FOR || (status.success() && ran > DIDNT_START) {
+            return None;
+        }
+        let text = std::fs::read(&self.log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let mut tail: Vec<&str> = text.lines().rev().filter(|l| !l.trim().is_empty()).take(15).collect();
+        tail.reverse();
+        let mut msg = format!("The editor closed {} seconds after starting ({status}).", ran.as_secs());
+        if let Some(d) = &self.drive {
+            msg.push_str(&format!(
+                " This project is on a drive formatted as {d}, which Unreal may not work on. If it keeps happening, try it on an APFS drive."
+            ));
+        }
+        if tail.is_empty() {
+            msg.push_str("\nIt didn't say why.");
+        } else {
+            msg.push_str(&format!("\n\nThe last thing it said:\n{}", tail.join("\n")));
+        }
+        msg.push_str(&format!("\n\nFull log: {}", self.log.display()));
+        Some(msg)
+    }
+}
+
+pub fn launch(repo: &Repo, cfg: &BinariesConfig) -> Result<Launched, String> {
     let _lock = lock_workspace(repo)?;
     check_launch_files(repo, cfg).map_err(|p| format!("Can't launch: {}", p.message))?;
     let mut c = program(repo, &cfg.launch)?;
-    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    c.spawn().map(|_| ()).map_err(|e| format!("Could not start {}: {e}", cfg.launch[0]))
+    let log = repo.meta_dir().join("editor-launch.log");
+    let out = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let err = out.try_clone().map_err(|e| format!("{}: {e}", log.display()))?;
+    c.stdin(std::process::Stdio::null()).stdout(out).stderr(err);
+    let child = c.spawn().map_err(|e| format!("Could not start {}: {e}", cfg.launch[0]))?;
+    Ok(Launched { child, started: std::time::Instant::now(), log, drive: crate::git::sidecars::unsuitable_drive(repo.root()) })
 }

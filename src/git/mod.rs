@@ -22,6 +22,7 @@ pub mod lfs_api;
 pub mod ops;
 pub mod repair;
 pub mod shelf;
+pub mod sidecars;
 pub mod status;
 pub mod submodules;
 pub mod switch;
