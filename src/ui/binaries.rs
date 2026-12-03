@@ -350,7 +350,19 @@ impl RepoTab {
     pub(super) fn bin_launch(&mut self) {
         let Some(cfg) = self.bin.active().cloned() else { return };
         match sync::launch(&self.repo, &cfg) {
-            Ok(()) => self.toast("Starting the editor…"),
+            Ok(editor) => {
+                self.toast("Starting the editor…");
+                let failed = self.background.errors.clone();
+                let ctx = self.background.ctx.clone();
+                std::thread::spawn(move || {
+                    if let Some(why) = editor.wait() {
+                        if let Ok(mut f) = failed.lock() {
+                            f.push(why);
+                        }
+                        ctx.request_repaint();
+                    }
+                });
+            }
             Err(e) => self.error(e),
         }
     }

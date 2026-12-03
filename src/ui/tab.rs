@@ -1,5 +1,6 @@
 //! State and behaviour of one open repository tab.
 
+use super::background::Background;
 use super::tree::{ancestor_dirs, FileTree, TreeFilter};
 use crate::changelists::{ChangelistStore, DEFAULT_ID};
 use crate::git::branches::{BranchRef, Stash, Submodule};
@@ -363,6 +364,7 @@ impl PendingIndex {
 type PendingCache = ((u64, u64, u64), Rc<PendingIndex>);
 
 pub struct RepoTab {
+    pub(super) background: Background,
     pub repo: Repo,
     pub title: String,
     /// Path inside the parent repository when opened as a submodule tab.
@@ -473,11 +475,13 @@ impl RepoTab {
         let local = Worker::new(repo.clone(), "local", move || c1.request_repaint());
         let net = Worker::new(repo.clone(), "net", move || c2.request_repaint());
         let changelists = ChangelistStore::load(&repo.meta_dir());
+        let background = Background::new(&repo, ctx);
         let title = match &parent {
             Some(p) => format!("{} › {}", p, repo.name()),
             None => repo.name(),
         };
         let mut tab = RepoTab {
+            background,
             title,
             parent,
             local,
@@ -884,6 +888,12 @@ impl RepoTab {
                 self.request_fetch();
             }
         }
+        for e in self.background.take_errors() {
+            self.error(e);
+        }
+        if self.background.take_tidied() {
+            self.request_status(true);
+        }
         let repo = self.repo.clone();
         self.bin.tick(ctx, &repo);
         self.toasts.retain(|t| t.error || t.created.elapsed() < Duration::from_secs(6));
@@ -1034,6 +1044,10 @@ impl RepoTab {
                 Err(e) => self.error(format!("Could not list branches: {e}")),
             },
             Msg::Done { title, result, net } => {
+                // These write files, so macOS may have put its own next to them again.
+                if ["Get Latest", "Switch branch", "Update submodules", "Unshelve", "Setup"].contains(&title.as_str()) {
+                    self.background.tidy(&self.repo);
+                }
                 self.on_done(title, result, settings);
                 if net {
                     self.request_locks();

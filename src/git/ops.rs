@@ -511,6 +511,11 @@ pub fn clone(url: &str, dest: &Path, log: &CmdLog) -> GitResult<Vec<String>> {
     if let Some(w) = super::git_version().ok().and_then(|v| super::clone_safety::old_git_warning(&v)) {
         warnings.push(w);
     }
+    if let Some(format) = super::sidecars::unsuitable_drive(dest) {
+        warnings.push(format!(
+            "This project is on a drive formatted as {format}. g4v cleans up the extra files macOS makes there, but an APFS drive is safer and works better with Unreal."
+        ));
+    }
     Ok(warnings)
 }
 

@@ -1,5 +1,6 @@
 //! The g4v desktop application (egui).
 
+mod background;
 mod binaries;
 mod detail;
 mod dialogs;

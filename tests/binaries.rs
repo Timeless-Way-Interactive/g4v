@@ -1018,3 +1018,19 @@ fn launch_bat_installer_and_g4v_share_one_lock() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "LOCKED");
     drop(held);
 }
+
+/// Launch used to throw the editor's output away, so one that closed at once looked like nothing happening.
+#[test]
+fn launch_says_why_an_editor_closed_right_away() {
+    let w = World::new();
+    let script = if cfg!(windows) { "bin/app.cmd" } else { "bin/app.sh" };
+    let r = w.clone("artist");
+    let mut cfg = config(false);
+    cfg.launch = vec![script.into()];
+    std::fs::create_dir_all(r.abs("bin")).unwrap();
+    let body =
+        if cfg!(windows) { "@echo Unable to load plugin Fx\r\n@exit /b 3\r\n" } else { "echo Unable to load plugin Fx >&2\nexit 3\n" };
+    std::fs::write(r.abs(script), body).unwrap();
+    let why = sync::launch(&r, &cfg).unwrap().wait().expect("it failed");
+    assert!(why.contains("Unable to load plugin Fx") && why.contains("editor-launch.log"), "{why}");
+}
