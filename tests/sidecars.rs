@@ -155,12 +155,8 @@ fn a_project_on_an_exfat_drive_stays_clean() {
     tidy(&repo);
     let mut left = Vec::new();
     all_sidecars(&mount.join("My Projects"), &mut left);
-    // Nothing reads the folders of hooks, nor the ones that only lead to a submodule's git folder.
-    let modules = repo.git_dir().join("modules");
-    left.retain(|p| {
-        !p.components().any(|c| c.as_os_str() == "hooks")
-            && ![modules.clone(), modules.join("Tools")].contains(&p.parent().unwrap().to_path_buf())
-    });
+    // Git never reads what isn't named like a hook.
+    left.retain(|p| !p.components().any(|c| c.as_os_str() == "hooks"));
     assert!(left.is_empty(), "{left:?}");
     assert!(git(&game, &["status", "--porcelain", "-uall"]).is_empty());
     git(&game, &["fsck", "--strict"]);

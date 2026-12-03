@@ -131,7 +131,10 @@ impl Repo {
         for dir in git_dirs(self.git_dir()) {
             // A read-only or damaged folder is reported by the Git commands that need it.
             let _ = exclude_sidecars(&dir);
-            removed += remove_sidecars_in(&dir, false);
+            // This folder, and the ones leading to it from the project's own git folder.
+            for d in dir.ancestors().take_while(|d| d.starts_with(self.git_dir())) {
+                removed += remove_sidecars_in(d, false);
+            }
             for (sub, recurse) in [("info", false), ("objects", true), ("refs", true), ("logs", true)] {
                 removed += remove_sidecars_in(&dir.join(sub), recurse);
             }
