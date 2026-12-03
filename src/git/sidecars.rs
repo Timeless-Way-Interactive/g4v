@@ -132,7 +132,7 @@ impl Repo {
             // A read-only or damaged folder is reported by the Git commands that need it.
             let _ = exclude_sidecars(&dir);
             removed += remove_sidecars_in(&dir, false);
-            for (sub, recurse) in [("info", false), ("objects/pack", false), ("objects/info", false), ("refs", true), ("logs", true)] {
+            for (sub, recurse) in [("info", false), ("objects", true), ("refs", true), ("logs", true)] {
                 removed += remove_sidecars_in(&dir.join(sub), recurse);
             }
         }
